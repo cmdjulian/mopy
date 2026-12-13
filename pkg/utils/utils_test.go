@@ -2,7 +2,6 @@ package utils
 
 import (
 	"reflect"
-	"sort"
 	"testing"
 )
 
@@ -33,6 +32,11 @@ func TestRemoveDuplicate(t *testing.T) {
 			want: []string{"a", "b", "c", "d"},
 		},
 		{
+			name: "preserves insertion order",
+			in:   []string{"z", "a", "m", "a", "b", "z", "c"},
+			want: []string{"z", "a", "m", "b", "c"},
+		},
+		{
 			name: "all identical",
 			in:   []string{"x", "x", "x"},
 			want: []string{"x"},
@@ -48,12 +52,8 @@ func TestRemoveDuplicate(t *testing.T) {
 				}
 				return
 			}
-			gotSorted := append([]string(nil), got...)
-			wantSorted := append([]string(nil), tt.want...)
-			sort.Strings(gotSorted)
-			sort.Strings(wantSorted)
-			if !reflect.DeepEqual(gotSorted, wantSorted) {
-				t.Errorf("RemoveDuplicate(%v) = %v, want %v (unordered)", tt.in, got, tt.want)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("RemoveDuplicate(%v) = %v, want %v", tt.in, got, tt.want)
 			}
 		})
 	}

@@ -3,15 +3,18 @@ package utils
 import "strings"
 
 func RemoveDuplicate(array []string) []string {
-	m := make(map[string]string)
+	if len(array) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(array))
+	cleared := make([]string, 0, len(array))
 	for _, x := range array {
-		m[x] = x
+		if _, ok := seen[x]; !ok {
+			seen[x] = struct{}{}
+			cleared = append(cleared, x)
+		}
 	}
-	var ClearedArr []string
-	for x, _ := range m {
-		ClearedArr = append(ClearedArr, x)
-	}
-	return ClearedArr
+	return cleared
 }
 
 func Difference(slice1 []string, slice2 []string) []string {

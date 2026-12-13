@@ -18,14 +18,20 @@ func TestNewFromBytes(t *testing.T) {
 		if cfg.PythonVersion != "3.11" {
 			t.Errorf("PythonVersion = %q, want %q", cfg.PythonVersion, "3.11")
 		}
-		if cfg.ApiVersion != "" {
-			t.Errorf("ApiVersion = %q, want empty", cfg.ApiVersion)
+		if cfg.ApiVersion != "v1" {
+			t.Errorf("ApiVersion = %q, want %q", cfg.ApiVersion, "v1")
 		}
 		if cfg.Project != "" {
 			t.Errorf("Project = %q, want empty", cfg.Project)
 		}
-		if cfg.Sbom != nil {
-			t.Errorf("Sbom = %v, want nil", *cfg.Sbom)
+		if cfg.Sbom == nil || !*cfg.Sbom {
+			t.Errorf("Sbom = %v, want true", cfg.Sbom)
+		}
+		if cfg.Flavour != "distroless" {
+			t.Errorf("Flavour = %q, want %q", cfg.Flavour, "distroless")
+		}
+		if cfg.PackageManager != "pip" {
+			t.Errorf("PackageManager = %q, want %q", cfg.PackageManager, "pip")
 		}
 	})
 
@@ -90,6 +96,95 @@ sbom: false
 		}
 	})
 
+	t.Run("full v2 config", func(t *testing.T) {
+		yamlData := `
+apiVersion: v2
+python: "3.12"
+flavour: slim
+package-manager: uv
+build-deps:
+  - gcc
+runtime-deps:
+  - libpq5
+user: "1000:1000"
+ports:
+  - "8000"
+  - "8443/tcp"
+  - "5353/udp"
+workdir: /app
+entrypoint:
+  - python
+  - -m
+cmd:
+  - uvicorn
+  - app:main
+secrets:
+  - id: npmrc
+    target: /root/.npmrc
+  - id: api_token
+    env: API_TOKEN
+indices:
+  - url: https://pypi.internal.example/simple
+    username: ci
+    password-secret: pypi_pass
+    trust: false
+pip:
+  - fastapi>=0.110
+project: src/
+sbom: true
+`
+		cfg, err := NewFromBytes([]byte(yamlData))
+		if err != nil {
+			t.Fatalf("NewFromBytes() unexpected error: %v", err)
+		}
+		if cfg.ApiVersion != "v2" {
+			t.Errorf("ApiVersion = %q, want v2", cfg.ApiVersion)
+		}
+		if cfg.Flavour != "slim" {
+			t.Errorf("Flavour = %q, want slim", cfg.Flavour)
+		}
+		if cfg.PackageManager != "uv" {
+			t.Errorf("PackageManager = %q, want uv", cfg.PackageManager)
+		}
+		if !reflect.DeepEqual(cfg.RuntimeDeps, []string{"libpq5"}) {
+			t.Errorf("RuntimeDeps = %v, want [libpq5]", cfg.RuntimeDeps)
+		}
+		if cfg.User != "1000:1000" {
+			t.Errorf("User = %q, want 1000:1000", cfg.User)
+		}
+		if !reflect.DeepEqual(cfg.Ports, []string{"8000", "8443/tcp", "5353/udp"}) {
+			t.Errorf("Ports = %v", cfg.Ports)
+		}
+		if cfg.Workdir != "/app" {
+			t.Errorf("Workdir = %q, want /app", cfg.Workdir)
+		}
+		if !reflect.DeepEqual(cfg.Entrypoint, []string{"python", "-m"}) {
+			t.Errorf("Entrypoint = %v", cfg.Entrypoint)
+		}
+		if !reflect.DeepEqual(cfg.Cmd, []string{"uvicorn", "app:main"}) {
+			t.Errorf("Cmd = %v", cfg.Cmd)
+		}
+		wantSecrets := []Secret{
+			{ID: "npmrc", Target: "/root/.npmrc"},
+			{ID: "api_token", Env: "API_TOKEN"},
+		}
+		if !reflect.DeepEqual(cfg.Secrets, wantSecrets) {
+			t.Errorf("Secrets = %+v, want %+v", cfg.Secrets, wantSecrets)
+		}
+		wantIndices := []Index{{
+			Url:            "https://pypi.internal.example/simple",
+			Username:       "ci",
+			PasswordSecret: "pypi_pass",
+			Trust:          false,
+		}}
+		if !reflect.DeepEqual(cfg.Indices, wantIndices) {
+			t.Errorf("Indices = %+v, want %+v", cfg.Indices, wantIndices)
+		}
+		if cfg.Project != "./src/" {
+			t.Errorf("Project = %q, want ./src/", cfg.Project)
+		}
+	})
+
 	t.Run("invalid yaml", func(t *testing.T) {
 		_, err := NewFromBytes([]byte("python: [unclosed\n"))
 		if err == nil {
@@ -143,7 +238,7 @@ func TestNewFromFilename(t *testing.T) {
 
 func TestValidate(t *testing.T) {
 	t.Run("apiVersion", func(t *testing.T) {
-		valid := []string{"", "v1"}
+		valid := []string{"", "v1", "v2"}
 		for _, v := range valid {
 			c := &Config{ApiVersion: v, PythonVersion: "3.11"}
 			if err := c.Validate(); err != nil {
@@ -151,7 +246,7 @@ func TestValidate(t *testing.T) {
 			}
 		}
 
-		invalid := []string{"v2", "1", "V1", "beta"}
+		invalid := []string{"v3", "1", "V1", "beta"}
 		for _, v := range invalid {
 			c := &Config{ApiVersion: v, PythonVersion: "3.11"}
 			if err := c.Validate(); err == nil {
@@ -233,6 +328,164 @@ func TestValidate(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("index and dependency URLs", func(t *testing.T) {
+		invalidIndices := [][]Index{
+			{{Url: ""}},
+			{{Url: "not-a-url"}},
+			{{Url: "https://"}},
+			{{Url: "://bad-url"}},
+		}
+		for _, indices := range invalidIndices {
+			c := &Config{PythonVersion: "3.11", Indices: indices}
+			if err := c.Validate(); err == nil {
+				t.Errorf("Validate() expected error for invalid index %+v, got nil", indices)
+			}
+		}
+
+		invalidDeps := []string{
+			"http://",
+			"https://:bad",
+			"git+https://",
+		}
+		for _, dep := range invalidDeps {
+			c := &Config{PythonVersion: "3.11", PipDependencies: []string{dep}}
+			if err := c.Validate(); err == nil {
+				t.Errorf("Validate() expected error for invalid dep URL %q, got nil", dep)
+			}
+		}
+	})
+
+	t.Run("v2 flavour and package-manager", func(t *testing.T) {
+		for _, f := range []string{"distroless", "debian", "slim", "ubuntu", "alpine"} {
+			c := &Config{ApiVersion: "v2", PythonVersion: "3.11", Flavour: f}
+			if err := c.Validate(); err != nil {
+				t.Errorf("Validate() unexpected error for flavour %q: %v", f, err)
+			}
+		}
+		for _, pm := range []string{"pip", "uv"} {
+			c := &Config{ApiVersion: "v2", PythonVersion: "3.11", PackageManager: pm}
+			if err := c.Validate(); err != nil {
+				t.Errorf("Validate() unexpected error for package-manager %q: %v", pm, err)
+			}
+		}
+
+		if err := (&Config{ApiVersion: "v2", PythonVersion: "3.11", Flavour: "centos"}).Validate(); err == nil {
+			t.Error("expected error for invalid flavour")
+		}
+		if err := (&Config{ApiVersion: "v2", PythonVersion: "3.11", PackageManager: "poetry"}).Validate(); err == nil {
+			t.Error("expected error for invalid package-manager")
+		}
+	})
+
+	t.Run("v2 runtime-deps", func(t *testing.T) {
+		// Allowed on non-distroless
+		c := &Config{ApiVersion: "v2", PythonVersion: "3.11", Flavour: "debian", RuntimeDeps: []string{"curl"}}
+		if err := c.Validate(); err != nil {
+			t.Errorf("unexpected error: %v", err)
+		}
+
+		// Rejected on distroless (explicit or empty)
+		for _, flavour := range []string{"", "distroless"} {
+			bad := &Config{ApiVersion: "v2", PythonVersion: "3.11", Flavour: flavour, RuntimeDeps: []string{"curl"}}
+			if err := bad.Validate(); err == nil {
+				t.Errorf("expected error for runtime-deps with flavour %q", flavour)
+			}
+		}
+
+		// Rejected empty entry
+		badEntry := &Config{ApiVersion: "v2", PythonVersion: "3.11", Flavour: "alpine", RuntimeDeps: []string{"  "}}
+		if err := badEntry.Validate(); err == nil {
+			t.Error("expected error for empty runtime-deps entry")
+		}
+	})
+
+	t.Run("v2 user", func(t *testing.T) {
+		valid := []string{"1000", "1000:1000", "appuser", "appuser:appgroup", "1000:appgroup", "nobody"}
+		for _, u := range valid {
+			c := &Config{ApiVersion: "v2", PythonVersion: "3.11", User: u}
+			if err := c.Validate(); err != nil {
+				t.Errorf("Validate() unexpected error for user %q: %v", u, err)
+			}
+		}
+		invalid := []string{":1000", "1000:", "a:b:c", "bad user", "123user"}
+		for _, u := range invalid {
+			c := &Config{ApiVersion: "v2", PythonVersion: "3.11", User: u}
+			if err := c.Validate(); err == nil {
+				t.Errorf("Validate() expected error for user %q, got nil", u)
+			}
+		}
+	})
+
+	t.Run("v2 ports", func(t *testing.T) {
+		valid := []string{"80", "8080/tcp", "53/udp", "1", "65535"}
+		for _, p := range valid {
+			c := &Config{ApiVersion: "v2", PythonVersion: "3.11", Ports: []string{p}}
+			if err := c.Validate(); err != nil {
+				t.Errorf("Validate() unexpected error for port %q: %v", p, err)
+			}
+		}
+		invalid := []string{"0", "65536", "-1", "80/sctp", "80/", "abc", "80/tcp/extra", ""}
+		for _, p := range invalid {
+			c := &Config{ApiVersion: "v2", PythonVersion: "3.11", Ports: []string{p}}
+			if err := c.Validate(); err == nil {
+				t.Errorf("Validate() expected error for port %q, got nil", p)
+			}
+		}
+	})
+
+	t.Run("v2 secrets", func(t *testing.T) {
+		valid := &Config{
+			ApiVersion:    "v2",
+			PythonVersion: "3.11",
+			Secrets: []Secret{
+				{ID: "mysecret"},
+				{ID: "npmrc", Target: "/root/.npmrc"},
+				{ID: "token", Env: "TOKEN"},
+			},
+		}
+		if err := valid.Validate(); err != nil {
+			t.Errorf("Validate() unexpected error for valid secrets: %v", err)
+		}
+
+		invalid := [][]Secret{
+			{{ID: ""}},
+			{{ID: "   "}},
+			{{ID: "bad id"}},
+			{{ID: "bad,id"}},
+		}
+		for _, s := range invalid {
+			c := &Config{ApiVersion: "v2", PythonVersion: "3.11", Secrets: s}
+			if err := c.Validate(); err == nil {
+				t.Errorf("Validate() expected error for secrets %+v, got nil", s)
+			}
+		}
+	})
+
+	t.Run("v2 fields rejected in v1", func(t *testing.T) {
+		v1Cases := []struct {
+			name string
+			cfg  *Config
+		}{
+			{"flavour", &Config{ApiVersion: "v1", PythonVersion: "3.11", Flavour: "slim"}},
+			{"package-manager", &Config{ApiVersion: "v1", PythonVersion: "3.11", PackageManager: "uv"}},
+			{"runtime-deps", &Config{ApiVersion: "v1", PythonVersion: "3.11", RuntimeDeps: []string{"curl"}}},
+			{"user", &Config{ApiVersion: "v1", PythonVersion: "3.11", User: "1000"}},
+			{"ports", &Config{ApiVersion: "v1", PythonVersion: "3.11", Ports: []string{"8080"}}},
+			{"workdir", &Config{ApiVersion: "v1", PythonVersion: "3.11", Workdir: "/app"}},
+			{"entrypoint", &Config{ApiVersion: "v1", PythonVersion: "3.11", Entrypoint: []string{"python"}}},
+			{"cmd", &Config{ApiVersion: "v1", PythonVersion: "3.11", Cmd: []string{"app.py"}}},
+			{"secrets", &Config{ApiVersion: "v1", PythonVersion: "3.11", Secrets: []Secret{{ID: "s"}}}},
+			{"password-secret", &Config{ApiVersion: "v1", PythonVersion: "3.11", Indices: []Index{{Url: "https://pypi.org/simple", PasswordSecret: "sec"}}}},
+		}
+		for _, tc := range v1Cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := tc.cfg.Validate(); err == nil {
+					t.Errorf("Validate() expected error for v2 field %s under v1, got nil", tc.name)
+				}
+			})
+		}
+	})
 }
 
 func TestMaskedDependencies(t *testing.T) {
@@ -250,6 +503,7 @@ func TestMaskedDependencies(t *testing.T) {
 		},
 	}
 
+	orig := append([]string(nil), c.PipDependencies...)
 	got := c.MaskedDependencies()
 	want := []string{
 		"numpy==1.22",
@@ -265,6 +519,20 @@ func TestMaskedDependencies(t *testing.T) {
 
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("MaskedDependencies() =\n  %v\nwant:\n  %v", got, want)
+	}
+	if !reflect.DeepEqual(c.PipDependencies, orig) {
+		t.Errorf("MaskedDependencies() mutated PipDependencies:\n  got:  %v\n  want: %v", c.PipDependencies, orig)
+	}
+
+	// Nil slice returns nil
+	if gotNil := (&Config{}).MaskedDependencies(); gotNil != nil {
+		t.Errorf("MaskedDependencies() on nil = %v, want nil", gotNil)
+	}
+
+	// Malformed URL does not panic/fatal
+	malformed := &Config{PipDependencies: []string{"http://[::1"}}
+	if gotMalformed := malformed.MaskedDependencies(); !reflect.DeepEqual(gotMalformed, []string{"http://[::1"}) {
+		t.Errorf("MaskedDependencies() on malformed URL = %v, want [http://[::1]", gotMalformed)
 	}
 }
 
