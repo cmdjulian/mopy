@@ -8,7 +8,8 @@
       "description": "API version of the Mopyfile format. Helps manage future compatibility.",
       "type": "string",
       "enum": [
-        "v1"
+        "v1",
+        "v2"
       ],
       "default": "v1"
     },
@@ -69,6 +70,78 @@
     "project": {
       "description": "Relative path to a Python file or folder. If a folder, it must contain a 'main.py'. Sets the entrypoint for the final image if present.",
       "type": "string"
+    },
+    "flavour": {
+      "description": "Base image flavour for the final container image (v2+).",
+      "type": "string",
+      "enum": [
+        "distroless",
+        "debian",
+        "slim",
+        "ubuntu",
+        "alpine"
+      ],
+      "default": "distroless"
+    },
+    "package-manager": {
+      "description": "Python package manager to use for installing dependencies (v2+).",
+      "type": "string",
+      "enum": [
+        "pip",
+        "uv"
+      ],
+      "default": "pip"
+    },
+    "runtime-deps": {
+      "description": "Additional system packages to install in the final runtime image (v2+).",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "description": "Name of the runtime package."
+      },
+      "default": []
+    },
+    "user": {
+      "description": "User (name or UID, optionally with group/GID) to run the container as (v2+).",
+      "type": "string"
+    },
+    "ports": {
+      "description": "Ports to expose from the container image in 'port[/tcp|/udp]' format (v2+).",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[0-9]+(/(tcp|udp))?$",
+        "description": "Port specification (e.g., '8080', '80/tcp', '53/udp')."
+      },
+      "default": []
+    },
+    "workdir": {
+      "description": "Working directory inside the container image (v2+).",
+      "type": "string"
+    },
+    "entrypoint": {
+      "description": "Container entrypoint command as an array of arguments (v2+).",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "description": "Entrypoint executable or argument."
+      }
+    },
+    "cmd": {
+      "description": "Default arguments or command for the container as an array of strings (v2+).",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "description": "Command argument."
+      }
+    },
+    "secrets": {
+      "description": "BuildKit secrets to mount during the build stage (v2+).",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/secret"
+      },
+      "default": []
     }
   },
   "required": [
@@ -93,6 +166,10 @@
           "description": "Optional password for index authentication. Ignored if username is not set.",
           "type": "string"
         },
+        "password-secret": {
+          "description": "Optional BuildKit secret ID for index password authentication (v2+).",
+          "type": "string"
+        },
         "trust": {
           "description": "Whether to add the index's domain as a trusted host (e.g., for self-signed certificates or HTTP).",
           "type": "boolean",
@@ -101,6 +178,28 @@
       },
       "required": [
         "url"
+      ],
+      "additionalProperties": false
+    },
+    "secret": {
+      "type": "object",
+      "description": "Configuration for a BuildKit build-time secret.",
+      "properties": {
+        "id": {
+          "description": "Identifier of the secret.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Optional target file path where the secret is mounted during build.",
+          "type": "string"
+        },
+        "env": {
+          "description": "Optional environment variable name to expose the secret as during build.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
       ],
       "additionalProperties": false
     }
