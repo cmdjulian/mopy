@@ -332,6 +332,19 @@ func TestValidate(t *testing.T) {
 				t.Errorf("Validate() expected error for invalid dep URL %q, got nil", dep)
 			}
 		}
+
+		placeholderCfg := &Config{
+			ApiVersion:    "v2",
+			PythonVersion: "3.11",
+			Indices:       []Index{{Url: "https://${build-arg.PYPI_HOST}/simple"}},
+			PipDependencies: []string{
+				"git+https://oauth2:${secret.git_token}@gitlab.com/org/private-http.git",
+				"https://${build-arg.PKG_HOST}/pkg.whl",
+			},
+		}
+		if err := placeholderCfg.Validate(); err != nil {
+			t.Errorf("Validate() unexpected error for URLs with placeholders: %v", err)
+		}
 	})
 
 	t.Run("v2 flavour and package-manager", func(t *testing.T) {
@@ -503,6 +516,7 @@ func TestMaskedDependencies(t *testing.T) {
 			"https://token:${secret.whl_token}@company.org/simple/pkg.whl",
 			"https://${secret.whl_token}@company.org/simple/pkg2.whl",
 			"https://company.org/simple/pkg3.whl?token=${secret.q_token}",
+			"https://user:pass@${build-arg.PKG_HOST}/pkg4.whl",
 			"https://example.com/noauth.whl",
 			"git+http://user:secret@github.com/org/repo.git",
 			"git+https://user:secret@github.com/org/repo.git@dev",
@@ -522,6 +536,7 @@ func TestMaskedDependencies(t *testing.T) {
 		"https://company.org/simple/pkg.whl",
 		"https://company.org/simple/pkg2.whl",
 		"https://company.org/simple/pkg3.whl?token=",
+		"https://${build-arg.PKG_HOST}/pkg4.whl",
 		"https://example.com/noauth.whl",
 		"git+http://github.com/org/repo.git",
 		"git+https://github.com/org/repo.git@dev",

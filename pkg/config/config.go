@@ -19,6 +19,7 @@ var (
 	gitHttpPattern           = regexp.MustCompile(`^git\+http(s)?://`)
 	pythonVersionPattern     = regexp.MustCompile(`^[2-9](\.\d{1,2})?(\.\d{1,2})?$`)
 	secretPlaceholderPattern = regexp.MustCompile(`\$\{secret\.[^}]+\}`)
+	placeholderPattern       = regexp.MustCompile(`\$\{[^}]+\}`)
 
 	validFlavours = map[string]struct{}{
 		"distroless": {},
@@ -152,7 +153,8 @@ func (c *Config) validateDependencyURLs() error {
 			continue
 		}
 
-		u, err := url.Parse(raw)
+		sanitized := placeholderPattern.ReplaceAllString(raw, "placeholder")
+		u, err := url.Parse(sanitized)
 		if err != nil || u.Host == "" {
 			return fmt.Errorf("invalid dependency URL %q", dep)
 		}
@@ -165,7 +167,8 @@ func (c *Config) validateIndices() error {
 		if strings.TrimSpace(idx.Url) == "" {
 			return fmt.Errorf("index[%d]: url cannot be empty", i)
 		}
-		u, err := url.Parse(idx.Url)
+		sanitized := placeholderPattern.ReplaceAllString(idx.Url, "placeholder")
+		u, err := url.Parse(sanitized)
 		if err != nil || u.Scheme == "" || u.Host == "" {
 			return fmt.Errorf("index[%d]: invalid url %q", i, idx.Url)
 		}
@@ -270,28 +273,33 @@ func (c *Config) MaskedDependencies() []string {
 	for i, dependency := range dependencies {
 		switch {
 		case httpPattern.MatchString(dependency):
-			cleaned := secretPlaceholderPattern.ReplaceAllString(dependency, "")
-			ref, err := url.Parse(cleaned)
-			if err != nil {
-				dependencies[i] = cleaned
-				continue
-			}
-			ref.User = nil
-			dependencies[i] = ref.String()
-
+			dependencies[i] = stripURLCredentials(dependency)
 		case gitHttpPattern.MatchString(dependency):
-			cleaned := secretPlaceholderPattern.ReplaceAllString(dependency[4:], "")
-			ref, err := url.Parse(cleaned)
-			if err != nil {
-				dependencies[i] = "git+" + cleaned
-				continue
-			}
-			ref.User = nil
-			dependencies[i] = "git+" + ref.String()
+			dependencies[i] = "git+" + stripURLCredentials(dependency[4:])
 		}
 	}
 
 	return dependencies
+}
+
+func stripURLCredentials(raw string) string {
+	cleaned := secretPlaceholderPattern.ReplaceAllString(raw, "")
+	var placeholders []string
+	sanitized := placeholderPattern.ReplaceAllStringFunc(cleaned, func(m string) string {
+		token := fmt.Sprintf("mopyplaceholder%d", len(placeholders))
+		placeholders = append(placeholders, m)
+		return token
+	})
+	ref, err := url.Parse(sanitized)
+	if err != nil {
+		return cleaned
+	}
+	ref.User = nil
+	out := ref.String()
+	for i, orig := range placeholders {
+		out = strings.ReplaceAll(out, fmt.Sprintf("mopyplaceholder%d", i), orig)
+	}
+	return out
 }
 
 func (c *Config) PyPiDependencies() []string {
