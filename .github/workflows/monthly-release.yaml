@@ -1,0 +1,66 @@
+name: Monthly Release
+
+on:
+  schedule:
+    - cron: '0 6 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check commits since latest semver tag
+        id: check
+        run: |
+          set -euo pipefail
+
+          latest_tag="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
+
+          if [ -z "${latest_tag}" ]; then
+            echo "No existing semver tag found; defaulting to v0.0.0"
+            latest_tag="v0.0.0"
+            commit_count="$(git rev-list HEAD --count)"
+          else
+            commit_count="$(git rev-list "${latest_tag}..HEAD" --count)"
+          fi
+
+          echo "Latest tag: ${latest_tag}, commits since tag: ${commit_count}"
+
+          if [ "${commit_count}" -eq 0 ]; then
+            echo "should_release=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          version="${latest_tag#v}"
+          IFS='.' read -r major minor patch <<< "${version}"
+          next_patch=$((patch + 1))
+          next_tag="v${major}.${minor}.${next_patch}"
+
+          echo "Next tag: ${next_tag}"
+          echo "should_release=true" >> "${GITHUB_OUTPUT}"
+          echo "next_tag=${next_tag}" >> "${GITHUB_OUTPUT}"
+
+      - name: Create and push patch tag and GitHub release
+        if: steps.check.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEXT_TAG: ${{ steps.check.outputs.next_tag }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git tag -a "${NEXT_TAG}" -m "Release ${NEXT_TAG}"
+          git push origin "${NEXT_TAG}"
+
+          gh release create "${NEXT_TAG}" --generate-notes --title "${NEXT_TAG}"

@@ -1,5 +1,2 @@
-keras==2.4.3
-pandas
-keras_pickle_wrapper
-sklearn
-tensorflow==2.2.0
+requests==2.31.0
+six==1.16.0

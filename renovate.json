@@ -1,9 +1,52 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
-    "config:base"
+    "config:recommended"
+  ],
+  "automerge": true,
+  "platformAutomerge": true,
+  "postUpdateOptions": [
+    "gomodTidy"
   ],
   "ignorePaths": [
     "example/**"
+  ],
+  "packageRules": [
+    {
+      "description": "Group Go minor and patch updates",
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "digest"
+      ],
+      "groupName": "go minor and patch dependencies"
+    },
+    {
+      "description": "Group Docker updates",
+      "matchManagers": [
+        "dockerfile"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "digest"
+      ],
+      "groupName": "docker updates"
+    },
+    {
+      "description": "Group GitHub Actions updates",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "digest"
+      ],
+      "groupName": "github-actions updates"
+    }
   ]
 }
