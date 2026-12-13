@@ -40,7 +40,7 @@ func NewFromFilename(filename string) (*Config, error) {
 	if err != nil {
 		return nil, errors.Wrap(err, "opening file")
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	contents, err := io.ReadAll(f)
 	if err != nil {
 		return nil, errors.Wrap(err, "reading config file")
