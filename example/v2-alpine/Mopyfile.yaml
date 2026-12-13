@@ -1,0 +1,13 @@
+#syntax=cmdjulian/mopy:v2
+
+apiVersion: v2
+python: "3.12"
+flavour: alpine
+
+runtime-deps:
+  - curl
+
+ports:
+  - "8080/tcp"
+
+project: main.py
