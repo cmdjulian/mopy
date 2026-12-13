@@ -10,9 +10,12 @@ import (
 )
 
 const (
-	distroless39Image = "gcr.io/distroless/python3:nonroot@sha256:49aeb0efbe5c01375e6d747c138c87cf89c6aa4dc5daac955b9afb6aba4027e4"
-	ubuntuBaseImage   = "ubuntu:24.04"
-	uvImage           = "ghcr.io/astral-sh/uv:latest"
+	distrolessDebian11Image = "gcr.io/distroless/python3-debian11:nonroot"
+	distrolessDebian12Image = "gcr.io/distroless/python3-debian12:nonroot"
+	distrolessDebian13Image = "gcr.io/distroless/python3-debian13:nonroot"
+	distrolessCC12Image     = "gcr.io/distroless/cc-debian12:nonroot"
+	ubuntuBaseImage         = "ubuntu:24.04"
+	uvImage                 = "ghcr.io/astral-sh/uv:latest"
 )
 
 // FlavourSpec describes the base images and OS tooling for a mopy flavour.
@@ -20,6 +23,7 @@ type FlavourSpec struct {
 	Name               string
 	BuilderImage       string
 	RuntimeImage       string
+	PythonSourceImage  string // non-empty when copying Python runtime into cc-debian12 distroless
 	PkgManager         string // "apt" or "apk"
 	IsAlpine           bool
 	NeedsNonrootSetup  bool
@@ -40,12 +44,22 @@ func resolveFlavour(cfg *config.Config, platform ocispecs.Platform) (FlavourSpec
 			BuilderImage: fmt.Sprintf("python:%s", cfg.PythonVersion),
 			PkgManager:   "apt",
 		}
-		if strings.HasPrefix(cfg.PythonVersion, "3.9") && (platform.Architecture == "amd64" || platform.Architecture == "arm64") {
-			spec.RuntimeImage = distroless39Image
-			spec.NeedsNonrootSetup = false
-		} else {
+		if !isDistrolessSupportedPlatform(platform) {
 			spec.RuntimeImage = fmt.Sprintf("python:%s-slim", cfg.PythonVersion)
 			spec.NeedsNonrootSetup = true
+			return spec, nil
+		}
+
+		switch pythonMajorMinor(cfg.PythonVersion) {
+		case "3.9":
+			spec.RuntimeImage = distrolessDebian11Image
+		case "3.11":
+			spec.RuntimeImage = distrolessDebian12Image
+		case "3.13":
+			spec.RuntimeImage = distrolessDebian13Image
+		default:
+			spec.RuntimeImage = distrolessCC12Image
+			spec.PythonSourceImage = fmt.Sprintf("python:%s-slim", cfg.PythonVersion)
 		}
 		return spec, nil
 
@@ -106,8 +120,43 @@ func setupBuilderBase(spec FlavourSpec, platform ocispecs.Platform) llb.State {
 	return state
 }
 
+func isDistrolessSupportedPlatform(platform ocispecs.Platform) bool {
+	if platform.OS != "" && platform.OS != "linux" {
+		return false
+	}
+	return platform.Architecture == "amd64" || platform.Architecture == "arm64"
+}
+
+func pythonMajorMinor(version string) string {
+	parts := strings.SplitN(version, ".", 3)
+	if len(parts) >= 2 {
+		return parts[0] + "." + parts[1]
+	}
+	return version
+}
+
 func setupRuntimeBase(cfg *config.Config, spec FlavourSpec, platform ocispecs.Platform) llb.State {
 	state := llb.Image(spec.RuntimeImage, llb.Platform(platform), llb.WithCustomNamef("runtime base %s", spec.RuntimeImage))
+
+	if spec.PythonSourceImage != "" {
+		pySrc := llb.Image(spec.PythonSourceImage, llb.Platform(platform), llb.WithCustomNamef("python runtime %s", spec.PythonSourceImage))
+		majorMinor := pythonMajorMinor(cfg.PythonVersion)
+		pyLibDir := fmt.Sprintf("/usr/local/lib/python%s", majorMinor)
+		state = state.File(
+			llb.Copy(pySrc, "/usr/local/bin/python*", "/usr/local/bin/", &llb.CopyInfo{
+				AllowWildcard:  true,
+				CreateDestPath: true,
+			}).
+				Copy(pySrc, "/usr/local/lib/libpython*", "/usr/local/lib/", &llb.CopyInfo{
+					AllowWildcard:  true,
+					CreateDestPath: true,
+				}).
+				Copy(pySrc, pyLibDir, pyLibDir, &llb.CopyInfo{
+					CreateDestPath: true,
+				}),
+			llb.WithCustomNamef("copy python %s into distroless", cfg.PythonVersion),
+		)
+	}
 
 	if spec.NeedsPythonInstall {
 		state = installOSPackages(

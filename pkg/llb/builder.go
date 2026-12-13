@@ -3,6 +3,7 @@ package llb
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"path"
 	"regexp"
@@ -24,7 +25,10 @@ const (
 	defaultPATH = "/home/nonroot/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 )
 
-var placeholderPattern = regexp.MustCompile(`\$\{([^}]+)\}`)
+var (
+	placeholderPattern = regexp.MustCompile(`\$\{([^}]+)\}`)
+	secretPattern      = regexp.MustCompile(`\$\{secret\.([^}]+)\}`)
+)
 
 var defaultPipEnvs = map[string]string{
 	"PIP_DISABLE_PIP_VERSION_CHECK": "1",
@@ -51,12 +55,14 @@ type BuildOptions struct {
 	MainContext    *llb.State // nil falls back to llb.Local("context")
 	BuildArgs      map[string]string
 	ExtraLabels    map[string]string
+	HasUVLock      bool
 }
 
-// BuildOutput contains the generated LLB state and OCI image configuration.
+// BuildOutput contains the generated LLB state, OCI image configuration, and OCI annotations.
 type BuildOutput struct {
 	State       llb.State
 	ImageConfig ocispecs.Image
+	Annotations map[string]string
 }
 
 // BuildLLB constructs the BuildKit LLB graph and OCI image config directly from cfg.
@@ -80,25 +86,38 @@ func BuildLLB(cfg *config.Config, opts BuildOptions) (*BuildOutput, error) {
 		return nil, err
 	}
 
-	builderState, err := buildBuilderStage(cfg, spec, mainCtx, platform)
+	builtins, err := computeBuiltins(cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	runtimeState := buildRuntimeStage(cfg, spec, builderState, mainCtx, platform)
+	labels := buildLabels(cfg, opts, builtins)
+	annotations := buildAnnotations(cfg, opts, builtins, labels)
+	resolvedEnvs := resolveMapPlaceholders(cfg.Envs, resolveContext{
+		buildArgs: opts.BuildArgs,
+		builtins:  builtins,
+		labels:    labels,
+	})
 
-	imgCfg, err := buildImageConfig(cfg, opts, platform)
+	pkgMgr := cfg.ResolvedPackageManager(opts.HasUVLock)
+
+	builderState, err := buildBuilderStage(cfg, opts, spec, mainCtx, pkgMgr, resolvedEnvs, platform)
 	if err != nil {
 		return nil, err
 	}
+
+	runtimeState := buildRuntimeStage(cfg, spec, builderState, mainCtx, resolvedEnvs, platform)
+
+	imgCfg := buildImageConfig(cfg, labels, resolvedEnvs, platform)
 
 	return &BuildOutput{
 		State:       runtimeState,
 		ImageConfig: imgCfg,
+		Annotations: annotations,
 	}, nil
 }
 
-func buildBuilderStage(cfg *config.Config, spec FlavourSpec, mainCtx llb.State, platform ocispecs.Platform) (llb.State, error) {
+func buildBuilderStage(cfg *config.Config, opts BuildOptions, spec FlavourSpec, mainCtx llb.State, pkgMgr string, resolvedEnvs map[string]string, platform ocispecs.Platform) (llb.State, error) {
 	state := setupBuilderBase(spec, platform)
 	state = state.File(llb.Mkdir("/build", 0755), llb.WithCustomName("mkdir /build")).Dir("/build")
 
@@ -117,7 +136,6 @@ func buildBuilderStage(cfg *config.Config, spec FlavourSpec, mainCtx llb.State, 
 		state = installOSPackages(state, spec.PkgManager, buildPkgs, platform, "install build-deps")
 	}
 
-	pkgMgr := effectivePackageManager(cfg)
 	if pkgMgr == "uv" {
 		state = installUV(state, platform)
 	}
@@ -127,18 +145,26 @@ func buildBuilderStage(cfg *config.Config, spec FlavourSpec, mainCtx llb.State, 
 	if pkgMgr == "uv" {
 		baseEnvs = defaultUVEnvs
 	}
-	state = applySortedEnvs(state, utils.Union(baseEnvs, cfg.Envs))
+	state = applySortedEnvs(state, utils.Union(baseEnvs, resolvedEnvs))
 
 	if len(cfg.PipDependencies) == 0 {
 		return state, nil
 	}
 
-	return installPythonDeps(state, cfg, mainCtx, pkgMgr, platform)
+	return installPythonDeps(state, cfg, opts, mainCtx, pkgMgr, platform)
 }
 
-func installPythonDeps(state llb.State, cfg *config.Config, mainCtx llb.State, pkgMgr string, platform ocispecs.Platform) (llb.State, error) {
+type netrcEntry struct {
+	machine  string
+	login    string
+	password string
+}
+
+func installPythonDeps(state llb.State, cfg *config.Config, opts BuildOptions, mainCtx llb.State, pkgMgr string, platform ocispecs.Platform) (llb.State, error) {
 	var runOpts []llb.RunOption
 	var installArgs []string
+	var netrcEntries []netrcEntry
+	secretIDs := make(map[string]struct{})
 
 	// Cache mount for pip or uv.
 	if pkgMgr == "uv" {
@@ -150,19 +176,6 @@ func installPythonDeps(state llb.State, cfg *config.Config, mainCtx llb.State, p
 	// SSH socket for git+ssh:// dependencies.
 	if len(cfg.SshDependencies()) > 0 {
 		runOpts = append(runOpts, llb.AddSSHSocket())
-	}
-
-	// Custom secrets from cfg.Secrets.
-	for _, s := range cfg.Secrets {
-		dest := s.Target
-		if dest == "" {
-			dest = "/run/secrets/" + s.ID
-		}
-		secOpts := []llb.SecretOption{llb.SecretID(s.ID)}
-		if s.Env != "" {
-			secOpts = append(secOpts, llb.SecretAsEnv(true), llb.SecretAsEnvName(s.Env))
-		}
-		runOpts = append(runOpts, llb.AddSecret(dest, secOpts...))
 	}
 
 	// Local dependencies: readonly bind mounts for requirements/pyproject/lockfiles, Copy for directories.
@@ -185,21 +198,44 @@ func installPythonDeps(state llb.State, cfg *config.Config, mainCtx llb.State, p
 		}
 	}
 
+	argCtx := resolveContext{buildArgs: opts.BuildArgs}
+
 	// Remote/PyPI dependencies.
 	remoteDeps := make([]string, 0, len(cfg.PipDependencies))
 	remoteDeps = append(remoteDeps, cfg.PyPiDependencies()...)
 	remoteDeps = append(remoteDeps, cfg.HttpDependencies()...)
 	remoteDeps = append(remoteDeps, cfg.SshDependencies()...)
 	for _, dep := range remoteDeps {
-		installArgs = append(installArgs, shellQuote(dep))
+		dep = resolveStringPlaceholders(dep, "", argCtx)
+		cleanedDep, entry, ids := extractDepSecret(dep)
+		if entry != nil {
+			netrcEntries = append(netrcEntries, *entry)
+			for _, id := range ids {
+				secretIDs[id] = struct{}{}
+			}
+		}
+		installArgs = append(installArgs, shellQuote(cleanedDep))
 	}
 
-	// Package indices (with secret mounts for PasswordSecret, never embedded in RUN args).
-	indexFlags, indexSecretOpts, err := buildIndexFlags(cfg.Indices, pkgMgr)
+	// Package indices (with ephemeral .netrc for ${secret.<ID>}, never in ExecOp args).
+	indexFlags, indexNetrc, indexSecrets, err := buildIndexFlags(cfg.Indices, pkgMgr, argCtx)
 	if err != nil {
 		return llb.State{}, err
 	}
-	runOpts = append(runOpts, indexSecretOpts...)
+	netrcEntries = append(netrcEntries, indexNetrc...)
+	for _, id := range indexSecrets {
+		secretIDs[id] = struct{}{}
+	}
+
+	// Mount all referenced secrets in deterministic sorted order.
+	sortedSecretIDs := make([]string, 0, len(secretIDs))
+	for id := range secretIDs {
+		sortedSecretIDs = append(sortedSecretIDs, id)
+	}
+	sort.Strings(sortedSecretIDs)
+	for _, id := range sortedSecretIDs {
+		runOpts = append(runOpts, llb.AddSecret("/run/secrets/"+id, llb.SecretID(id)))
+	}
 
 	var cmdPrefix string
 	if pkgMgr == "uv" {
@@ -211,7 +247,25 @@ func installPythonDeps(state llb.State, cfg *config.Config, mainCtx llb.State, p
 	parts := []string{cmdPrefix}
 	parts = append(parts, indexFlags...)
 	parts = append(parts, installArgs...)
-	fullCmd := strings.Join(parts, " ")
+	installCmd := strings.Join(parts, " ")
+
+	fullCmd := installCmd
+	if len(netrcEntries) > 0 {
+		var printfLines []string
+		for _, e := range netrcEntries {
+			printfLines = append(printfLines, fmt.Sprintf(
+				"printf 'machine %%s\\n  login %%s\\n  password %%s\\n' %s %s %s",
+				shellQuote(e.machine),
+				shellExpandSecrets(e.login),
+				shellExpandSecrets(e.password),
+			))
+		}
+		fullCmd = fmt.Sprintf(
+			"trap 'rm -f /root/.netrc' EXIT; { %s; } > /root/.netrc && chmod 600 /root/.netrc && %s",
+			strings.Join(printfLines, "; "),
+			installCmd,
+		)
+	}
 
 	runOpts = append(runOpts,
 		llb.Args([]string{"sh", "-c", fullCmd}),
@@ -229,44 +283,52 @@ func isBindMountManifest(p string) bool {
 		strings.HasSuffix(base, ".lock")
 }
 
-func buildIndexFlags(indices []config.Index, pkgMgr string) ([]string, []llb.RunOption, error) {
+func buildIndexFlags(indices []config.Index, pkgMgr string, argCtx resolveContext) ([]string, []netrcEntry, []string, error) {
 	if len(indices) == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 
 	var flags []string
-	var secretOpts []llb.RunOption
+	var entries []netrcEntry
+	var secretIDs []string
 
 	if pkgMgr == "pip" {
 		flags = append(flags, "--retries 2")
 	}
 
 	for _, idx := range indices {
-		u, err := url.Parse(idx.Url)
+		idxURL := resolveStringPlaceholders(idx.Url, "", argCtx)
+		idxUser := strings.TrimSpace(resolveStringPlaceholders(idx.Username, "", argCtx))
+		idxPass := resolveStringPlaceholders(idx.Password, "", argCtx)
+
+		u, err := url.Parse(idxURL)
 		if err != nil {
-			return nil, nil, errors.Wrapf(err, "parsing index url %q", idx.Url)
+			return nil, nil, nil, errors.Wrapf(err, "parsing index url %q", idx.Url)
 		}
 
-		user := strings.TrimSpace(idx.Username)
-		if idx.PasswordSecret != "" {
-			secretPath := "/run/secrets/" + idx.PasswordSecret
-			secretOpts = append(secretOpts, llb.AddSecret(secretPath, llb.SecretID(idx.PasswordSecret)))
+		userSecrets := extractSecretIDs(idxUser)
+		passSecrets := extractSecretIDs(idxPass)
+		if len(userSecrets) > 0 || len(passSecrets) > 0 {
+			secretIDs = append(secretIDs, userSecrets...)
+			secretIDs = append(secretIDs, passSecrets...)
 
-			// Construct URL dynamically in shell so the secret value never appears in LLB ExecOp args.
 			u.User = nil
-			withoutScheme := strings.TrimPrefix(u.String(), u.Scheme+"://")
-			var urlExpr string
-			if user != "" {
-				urlExpr = fmt.Sprintf(`"%s://%s:$(cat %s)@%s"`, u.Scheme, user, shellQuote(secretPath), withoutScheme)
-			} else {
-				urlExpr = fmt.Sprintf(`"%s://$(cat %s)@%s"`, u.Scheme, shellQuote(secretPath), withoutScheme)
+			flags = append(flags, "--extra-index-url "+shellQuote(u.String()))
+
+			login := idxUser
+			if login == "" {
+				login = "__token__"
 			}
-			flags = append(flags, "--extra-index-url "+urlExpr)
+			entries = append(entries, netrcEntry{
+				machine:  u.Hostname(),
+				login:    login,
+				password: idxPass,
+			})
 		} else {
-			if user != "" && strings.TrimSpace(idx.Password) == "" {
-				u.User = url.User(user)
-			} else if user != "" && strings.TrimSpace(idx.Password) != "" {
-				u.User = url.UserPassword(user, idx.Password)
+			if idxUser != "" && strings.TrimSpace(idxPass) == "" {
+				u.User = url.User(idxUser)
+			} else if idxUser != "" && strings.TrimSpace(idxPass) != "" {
+				u.User = url.UserPassword(idxUser, idxPass)
 			}
 			flags = append(flags, "--extra-index-url "+shellQuote(u.String()))
 		}
@@ -280,10 +342,134 @@ func buildIndexFlags(indices []config.Index, pkgMgr string) ([]string, []llb.Run
 		}
 	}
 
-	return flags, secretOpts, nil
+	return flags, entries, secretIDs, nil
 }
 
-func buildRuntimeStage(cfg *config.Config, spec FlavourSpec, builderState, mainCtx llb.State, platform ocispecs.Platform) llb.State {
+func extractDepSecret(dep string) (string, *netrcEntry, []string) {
+	var prefix, raw string
+	switch {
+	case strings.HasPrefix(dep, "https://") || strings.HasPrefix(dep, "http://"):
+		raw = dep
+	case strings.HasPrefix(dep, "git+https://") || strings.HasPrefix(dep, "git+http://"):
+		prefix = "git+"
+		raw = dep[4:]
+	default:
+		return dep, nil, nil
+	}
+
+	schemeEnd := strings.Index(raw, "://")
+	if schemeEnd < 0 {
+		return dep, nil, nil
+	}
+	scheme := raw[:schemeEnd]
+	afterScheme := raw[schemeEnd+3:]
+
+	slashIdx := strings.IndexByte(afterScheme, '/')
+	authority := afterScheme
+	if slashIdx >= 0 {
+		authority = afterScheme[:slashIdx]
+	}
+	atIdx := strings.LastIndexByte(authority, '@')
+	if atIdx < 0 {
+		return dep, nil, nil
+	}
+
+	userinfo := authority[:atIdx]
+	hostPort := authority[atIdx+1:]
+	rest := afterScheme[atIdx+1:]
+
+	user, pass, hasPass := strings.Cut(userinfo, ":")
+	userSecrets := extractSecretIDs(user)
+	passSecrets := extractSecretIDs(pass)
+	if len(userSecrets) == 0 && len(passSecrets) == 0 {
+		return dep, nil, nil
+	}
+
+	var ids []string
+	ids = append(ids, userSecrets...)
+	ids = append(ids, passSecrets...)
+
+	login := user
+	password := pass
+	if !hasPass {
+		if login == "" {
+			login = "__token__"
+		}
+		password = ""
+	} else if login == "" {
+		login = "__token__"
+	}
+
+	machine := hostPort
+	if h, _, err := net.SplitHostPort(hostPort); err == nil {
+		machine = h
+	}
+
+	cleanedURL := prefix + scheme + "://" + rest
+	return cleanedURL, &netrcEntry{
+		machine:  machine,
+		login:    login,
+		password: password,
+	}, ids
+}
+
+func extractSecretIDs(s string) []string {
+	matches := secretPattern.FindAllStringSubmatch(s, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(matches))
+	for _, m := range matches {
+		ids = append(ids, m[1])
+	}
+	return ids
+}
+
+func collectConfigSecretIDs(cfg *config.Config) []string {
+	seen := make(map[string]struct{})
+	var ids []string
+	add := func(s string) {
+		for _, id := range extractSecretIDs(s) {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				ids = append(ids, id)
+			}
+		}
+	}
+	for _, idx := range cfg.Indices {
+		add(idx.Username)
+		add(idx.Password)
+	}
+	for _, dep := range cfg.PipDependencies {
+		add(dep)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func shellExpandSecrets(s string) string {
+	locs := secretPattern.FindAllStringSubmatchIndex(s, -1)
+	if len(locs) == 0 {
+		return shellQuote(s)
+	}
+
+	var parts []string
+	last := 0
+	for _, loc := range locs {
+		if loc[0] > last {
+			parts = append(parts, shellQuote(s[last:loc[0]]))
+		}
+		secretID := s[loc[2]:loc[3]]
+		parts = append(parts, fmt.Sprintf(`"$(cat %s)"`, shellQuote("/run/secrets/"+secretID)))
+		last = loc[1]
+	}
+	if last < len(s) {
+		parts = append(parts, shellQuote(s[last:]))
+	}
+	return strings.Join(parts, "")
+}
+
+func buildRuntimeStage(cfg *config.Config, spec FlavourSpec, builderState, mainCtx llb.State, resolvedEnvs map[string]string, platform ocispecs.Platform) llb.State {
 	state := setupRuntimeBase(cfg, spec, platform)
 
 	nonrootChown := &llb.ChownOpt{
@@ -318,13 +504,10 @@ func buildRuntimeStage(cfg *config.Config, spec FlavourSpec, builderState, mainC
 	runtimeEnvs := utils.Union(map[string]string{
 		"PYTHONUNBUFFERED": "1",
 		"PATH":             defaultPATH,
-	}, cfg.Envs)
+	}, resolvedEnvs)
 	state = applySortedEnvs(state, runtimeEnvs)
 
-	user := cfg.User
-	if user == "" {
-		user = fmt.Sprintf("%d:%d", nonrootUID, nonrootGID)
-	}
+	user := fmt.Sprintf("%d:%d", nonrootUID, nonrootGID)
 	state = state.User(user)
 
 	workdir := resolveWorkingDir(cfg)
@@ -335,22 +518,13 @@ func buildRuntimeStage(cfg *config.Config, spec FlavourSpec, builderState, mainC
 	return state
 }
 
-func buildImageConfig(cfg *config.Config, opts BuildOptions, platform ocispecs.Platform) (ocispecs.Image, error) {
+func buildImageConfig(cfg *config.Config, labels, resolvedEnvs map[string]string, platform ocispecs.Platform) ocispecs.Image {
 	runtimeEnvs := utils.Union(map[string]string{
 		"PYTHONUNBUFFERED": "1",
 		"PATH":             defaultPATH,
-	}, cfg.Envs)
+	}, resolvedEnvs)
 
-	labels, err := buildLabels(cfg, opts.ExtraLabels)
-	if err != nil {
-		return ocispecs.Image{}, err
-	}
-
-	user := cfg.User
-	if user == "" {
-		user = fmt.Sprintf("%d:%d", nonrootUID, nonrootGID)
-	}
-
+	user := fmt.Sprintf("%d:%d", nonrootUID, nonrootGID)
 	exposedPorts := buildExposedPorts(cfg.Ports)
 	workdir := resolveWorkingDir(cfg)
 	entrypoint, cmd := resolveEntrypointAndCmd(cfg)
@@ -373,58 +547,146 @@ func buildImageConfig(cfg *config.Config, opts BuildOptions, platform ocispecs.P
 			WorkingDir:   workdir,
 			Labels:       labels,
 		},
-	}, nil
+	}
 }
 
-func buildLabels(cfg *config.Config, extraLabels map[string]string) (map[string]string, error) {
+type resolveContext struct {
+	buildArgs map[string]string
+	builtins  map[string]string
+	labels    map[string]string
+}
+
+func computeBuiltins(cfg *config.Config) (map[string]string, error) {
 	apiVersion := cfg.ApiVersion
 	if apiVersion == "" {
 		apiVersion = "v1"
 	}
 
-	labels := utils.Union(defaultLabels, map[string]string{
+	deps := cfg.MaskedDependencies()
+	if deps == nil {
+		deps = []string{}
+	}
+	sbomBytes, err := json.Marshal(deps)
+	if err != nil {
+		return nil, errors.Wrap(err, "marshaling mopy.sbom")
+	}
+
+	return map[string]string{
 		"mopy.version":        apiVersion,
 		"mopy.python.version": cfg.PythonVersion,
+		"mopy.sbom":           string(sbomBytes),
+	}, nil
+}
+
+func buildLabels(cfg *config.Config, opts BuildOptions, builtins map[string]string) map[string]string {
+	raw := utils.Union(defaultLabels, map[string]string{
+		"mopy.version":        builtins["mopy.version"],
+		"mopy.python.version": builtins["mopy.python.version"],
 	})
 
 	if cfg.Sbom == nil || *cfg.Sbom {
-		deps := cfg.MaskedDependencies()
-		if deps == nil {
-			deps = []string{}
-		}
-		sbomBytes, err := json.Marshal(deps)
-		if err != nil {
-			return nil, errors.Wrap(err, "marshaling mopy.sbom")
-		}
-		labels["mopy.sbom"] = string(sbomBytes)
+		raw["mopy.sbom"] = builtins["mopy.sbom"]
 	}
 
 	for k, v := range cfg.Labels {
-		labels[k] = v
+		raw[k] = v
 	}
-	for k, v := range extraLabels {
-		labels[k] = v
+	for k, v := range opts.ExtraLabels {
+		raw[k] = v
 	}
 
-	// Expand ${key} placeholders deterministically using sorted keys.
-	keys := make([]string, 0, len(labels))
-	for k := range labels {
+	keys := make([]string, 0, len(raw))
+	for k := range raw {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 
-	expanded := make(map[string]string, len(labels))
-	for _, k := range keys {
-		expanded[k] = placeholderPattern.ReplaceAllStringFunc(labels[k], func(match string) string {
-			refKey := match[2 : len(match)-1]
-			if val, ok := labels[refKey]; ok {
-				return val
+	expanded := make(map[string]string, len(raw))
+	visiting := make(map[string]bool, len(raw))
+
+	var resolveLabel func(k string) string
+	resolveLabel = func(k string) string {
+		if val, ok := expanded[k]; ok {
+			return val
+		}
+		if visiting[k] {
+			return raw[k]
+		}
+		visiting[k] = true
+		defer delete(visiting, k)
+
+		val := placeholderPattern.ReplaceAllStringFunc(raw[k], func(match string) string {
+			ref := match[2 : len(match)-1]
+			if ref == "build-arg" {
+				return opts.BuildArgs[k]
+			}
+			if strings.HasPrefix(ref, "build-arg.") {
+				return opts.BuildArgs[strings.TrimPrefix(ref, "build-arg.")]
+			}
+			if bVal, ok := builtins[ref]; ok {
+				return bVal
+			}
+			if _, ok := raw[ref]; ok && !visiting[ref] {
+				return resolveLabel(ref)
 			}
 			return match
 		})
+		expanded[k] = val
+		return val
 	}
 
-	return expanded, nil
+	for _, k := range keys {
+		resolveLabel(k)
+	}
+	return expanded
+}
+
+func buildAnnotations(cfg *config.Config, opts BuildOptions, builtins, labels map[string]string) map[string]string {
+	if len(cfg.Annotations) == 0 {
+		return nil
+	}
+	return resolveMapPlaceholders(cfg.Annotations, resolveContext{
+		buildArgs: opts.BuildArgs,
+		builtins:  builtins,
+		labels:    labels,
+	})
+}
+
+func resolveMapPlaceholders(m map[string]string, ctx resolveContext) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = resolveStringPlaceholders(v, k, ctx)
+	}
+	return out
+}
+
+func resolveStringPlaceholders(input, mapKey string, ctx resolveContext) string {
+	return placeholderPattern.ReplaceAllStringFunc(input, func(match string) string {
+		ref := match[2 : len(match)-1]
+		if ref == "build-arg" {
+			if mapKey != "" {
+				return ctx.buildArgs[mapKey]
+			}
+			return ""
+		}
+		if strings.HasPrefix(ref, "build-arg.") {
+			return ctx.buildArgs[strings.TrimPrefix(ref, "build-arg.")]
+		}
+		if ctx.builtins != nil {
+			if val, ok := ctx.builtins[ref]; ok {
+				return val
+			}
+		}
+		if ctx.labels != nil {
+			if val, ok := ctx.labels[ref]; ok {
+				return val
+			}
+		}
+		return match
+	})
 }
 
 func buildExposedPorts(ports []string) map[string]struct{} {
@@ -442,9 +704,6 @@ func buildExposedPorts(ports []string) map[string]struct{} {
 }
 
 func resolveWorkingDir(cfg *config.Config) string {
-	if cfg.Workdir != "" {
-		return cfg.Workdir
-	}
 	if cfg.Project == "" {
 		return ""
 	}
@@ -456,34 +715,18 @@ func resolveWorkingDir(cfg *config.Config) string {
 }
 
 func resolveEntrypointAndCmd(cfg *config.Config) ([]string, []string) {
-	var entrypoint []string
+	if cfg.Project == "" {
+		return nil, nil
+	}
+	entrypoint := []string{"python"}
 	var cmd []string
-
-	if cfg.Project != "" {
-		entrypoint = []string{"python"}
-		if strings.HasSuffix(cfg.Project, ".py") {
-			project := strings.TrimSuffix(cfg.Project, "/")
-			cmd = []string{"/home/nonroot/" + path.Base(project)}
-		} else {
-			cmd = []string{"main.py"}
-		}
+	if strings.HasSuffix(cfg.Project, ".py") {
+		project := strings.TrimSuffix(cfg.Project, "/")
+		cmd = []string{"/home/nonroot/" + path.Base(project)}
+	} else {
+		cmd = []string{"main.py"}
 	}
-
-	if len(cfg.Entrypoint) > 0 {
-		entrypoint = slices.Clone(cfg.Entrypoint)
-	}
-	if len(cfg.Cmd) > 0 {
-		cmd = slices.Clone(cfg.Cmd)
-	}
-
 	return entrypoint, cmd
-}
-
-func effectivePackageManager(cfg *config.Config) string {
-	if cfg.PackageManager == "uv" {
-		return "uv"
-	}
-	return "pip"
 }
 
 func applySortedEnvs(state llb.State, envs map[string]string) llb.State {

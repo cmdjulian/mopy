@@ -48,6 +48,11 @@ func Build(ctx context.Context, c gatewayclient.Client) (*gatewayclient.Result, 
 		return nil, errors.Wrap(err, "failed to load main build context")
 	}
 
+	hasUVLock := false
+	if mopyConfig.PackageManager == "" && mopyConfig.ResolvedPackageManager(false) != "uv" {
+		hasUVLock = hasUVLockInContext(ctx, c)
+	}
+
 	targetPlatforms := make([]*ocispecs.Platform, 0, len(duc.TargetPlatforms))
 	for i := range duc.TargetPlatforms {
 		p := duc.TargetPlatforms[i]
@@ -62,6 +67,7 @@ func Build(ctx context.Context, c gatewayclient.Client) (*gatewayclient.Result, 
 		Platforms: make([]exptypes.Platform, len(targetPlatforms)),
 	}
 	finalResult := gatewayclient.NewResult()
+	var indexAnnotations map[string]string
 	var resultMu sync.Mutex
 
 	eg, egCtx := errgroup.WithContext(ctx)
@@ -75,6 +81,7 @@ func Build(ctx context.Context, c gatewayclient.Client) (*gatewayclient.Result, 
 				MainContext:    mainCtx,
 				BuildArgs:      duc.BuildArgs,
 				ExtraLabels:    duc.Labels,
+				HasUVLock:      hasUVLock,
 			}
 
 			builtImageResult, buildErr := buildImage(egCtx, c, mopyConfig, opts, duc.CacheImports, isMultiPlatform)
@@ -85,6 +92,9 @@ func Build(ctx context.Context, c gatewayclient.Client) (*gatewayclient.Result, 
 			resultMu.Lock()
 			builtImageResult.AddToClientResult(finalResult)
 			exportPlatforms.Platforms[currentIndex] = builtImageResult.ExportPlatform
+			if indexAnnotations == nil && len(builtImageResult.Annotations) > 0 {
+				indexAnnotations = builtImageResult.Annotations
+			}
 			resultMu.Unlock()
 			return nil
 		})
@@ -100,6 +110,9 @@ func Build(ctx context.Context, c gatewayclient.Client) (*gatewayclient.Result, 
 			return nil, errors.Wrap(err, "failed to marshal multi-platform export metadata")
 		}
 		finalResult.AddMeta(exptypes.ExporterPlatformsKey, dt)
+		for k, v := range indexAnnotations {
+			finalResult.AddMeta(exptypes.AnnotationIndexKey(k), []byte(v))
+		}
 	}
 
 	return finalResult, nil
@@ -112,13 +125,14 @@ func handleSubrequests(ctx context.Context, c gatewayclient.Client, duc *dockeru
 			if err != nil {
 				return nil, err
 			}
-			secrets := make([]outline.Secret, 0, len(cfg.Secrets))
-			for _, s := range cfg.Secrets {
-				secrets = append(secrets, outline.Secret{Name: s.ID})
+			secretIDs := collectConfigSecretIDs(cfg)
+			secrets := make([]outline.Secret, 0, len(secretIDs))
+			for _, id := range secretIDs {
+				secrets = append(secrets, outline.Secret{Name: id})
 			}
 			return &outline.Outline{
 				Name:        "default",
-				Description: fmt.Sprintf("Python %s (%s/%s)", cfg.PythonVersion, cfg.Flavour, cfg.PackageManager),
+				Description: fmt.Sprintf("Python %s (%s/%s)", cfg.PythonVersion, cfg.Flavour, cfg.ResolvedPackageManager(false)),
 				Secrets:     secrets,
 			}, nil
 		},
@@ -132,7 +146,7 @@ func handleSubrequests(ctx context.Context, c gatewayclient.Client, duc *dockeru
 					{
 						Name:        "default",
 						Default:     true,
-						Description: fmt.Sprintf("Python %s (%s/%s)", cfg.PythonVersion, cfg.Flavour, cfg.PackageManager),
+						Description: fmt.Sprintf("Python %s (%s/%s)", cfg.PythonVersion, cfg.Flavour, cfg.ResolvedPackageManager(false)),
 					},
 				},
 			}, nil
@@ -144,6 +158,7 @@ func handleSubrequests(ctx context.Context, c gatewayclient.Client, duc *dockeru
 type buildResult struct {
 	Reference      gatewayclient.Reference
 	ImageConfig    []byte
+	Annotations    map[string]string
 	Platform       *ocispecs.Platform
 	MultiPlatform  bool
 	ExportPlatform exptypes.Platform
@@ -154,9 +169,16 @@ func (br *buildResult) AddToClientResult(cr *gatewayclient.Result) {
 	if br.MultiPlatform {
 		cr.AddMeta(fmt.Sprintf("%s/%s", exptypes.ExporterImageConfigKey, br.ExportPlatform.ID), br.ImageConfig)
 		cr.AddRef(br.ExportPlatform.ID, br.Reference)
+		p := br.ExportPlatform.Platform
+		for k, v := range br.Annotations {
+			cr.AddMeta(exptypes.AnnotationManifestKey(&p, k), []byte(v))
+		}
 	} else {
 		cr.AddMeta(exptypes.ExporterImageConfigKey, br.ImageConfig)
 		cr.SetRef(br.Reference)
+		for k, v := range br.Annotations {
+			cr.AddMeta(exptypes.AnnotationManifestKey(nil, k), []byte(v))
+		}
 	}
 }
 
@@ -179,6 +201,7 @@ func buildImage(
 		return nil, errors.Wrap(err, "failed to build LLB state")
 	}
 
+	result.Annotations = out.Annotations
 	result.ImageConfig, err = json.Marshal(out.ImageConfig)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to marshal image config to JSON")
@@ -259,4 +282,32 @@ func readMopyConfig(ctx context.Context, c gatewayclient.Client) (*config.Config
 	}
 
 	return cfg, nil
+}
+
+func hasUVLockInContext(ctx context.Context, c gatewayclient.Client) bool {
+	src := llb.Local(
+		localNameContext,
+		llb.IncludePatterns([]string{"uv.lock"}),
+		llb.SessionID(c.BuildOpts().SessionID),
+		llb.SharedKeyHint("uv.lock"),
+		dockerui.WithInternalName("check uv.lock in context"),
+	)
+
+	def, err := src.Marshal(ctx)
+	if err != nil {
+		return false
+	}
+
+	res, err := c.Solve(ctx, gatewayclient.SolveRequest{Definition: def.ToPB()})
+	if err != nil {
+		return false
+	}
+
+	ref, err := res.SingleRef()
+	if err != nil {
+		return false
+	}
+
+	_, err = ref.StatFile(ctx, gatewayclient.StatRequest{Path: "uv.lock"})
+	return err == nil
 }

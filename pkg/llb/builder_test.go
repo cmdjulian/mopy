@@ -98,7 +98,7 @@ labels:
 
 	ops := decodeOps(t, out.State)
 	srcs := sourceIdentifiers(ops)
-	if !containsSubstr(srcs, "gcr.io/distroless/python3:nonroot@sha256:") {
+	if !containsSubstr(srcs, "gcr.io/distroless/python3-debian11:nonroot") {
 		t.Errorf("expected distroless 3.9 image on amd64, got sources: %v", srcs)
 	}
 	if !containsSubstr(srcs, "docker-image://docker.io/library/python:3.9") {
@@ -234,28 +234,20 @@ apiVersion: v2
 python: "3.12"
 flavour: slim
 package-manager: uv
-user: "1000:1000"
-workdir: /app
-entrypoint: ["uvicorn"]
-cmd: ["app:main", "--host", "0.0.0.0"]
 ports:
   - "8000"
   - "9090/udp"
-secrets:
-  - id: npmrc
-    target: /root/.npmrc
-  - id: api_token
-    env: API_TOKEN
 indices:
   - url: https://pypi.internal.example/simple
     username: ci-user
-    password-secret: pypi_pass
+    password: "${secret.pypi_pass}"
     trust: true
 pip:
   - fastapi
   - ./pyproject.toml
   - ./uv.lock
   - git+ssh://git@github.com/org/private-repo.git
+  - git+https://oauth2:${secret.git_token}@gitlab.com/org/private-http.git
 project: ./app
 labels:
   custom.ver: "${mopy.version}"
@@ -288,9 +280,9 @@ labels:
 		sawUVInstall   bool
 		sawUVCache     bool
 		sawSSHMount    bool
-		sawSecretNpmrc bool
-		sawSecretEnv   bool
 		sawSecretPypi  bool
+		sawSecretGit   bool
+		sawNetrcSetup  bool
 		sawPyprojectRo bool
 		sawLockfileRo  bool
 	)
@@ -302,14 +294,14 @@ labels:
 			if !strings.Contains(argsStr, "--allow-insecure-host") {
 				t.Errorf("expected --allow-insecure-host for trusted uv index, got: %s", argsStr)
 			}
-			if !strings.Contains(argsStr, "/run/secrets/pypi_pass") {
-				t.Errorf("expected secret path reference in shell command, got: %s", argsStr)
+			if strings.Contains(argsStr, "trap 'rm -f /root/.netrc' EXIT") &&
+				strings.Contains(argsStr, "/run/secrets/pypi_pass") &&
+				strings.Contains(argsStr, "/run/secrets/git_token") &&
+				strings.Contains(argsStr, "chmod 600 /root/.netrc") {
+				sawNetrcSetup = true
 			}
-		}
-
-		for _, se := range ex.Secretenv {
-			if se.ID == "api_token" && se.Name == "API_TOKEN" {
-				sawSecretEnv = true
+			if strings.Contains(argsStr, "oauth2:") || strings.Contains(argsStr, "ci-user@") {
+				t.Errorf("expected credentials stripped from URLs in ExecOp args, got: %s", argsStr)
 			}
 		}
 
@@ -322,12 +314,14 @@ labels:
 			}
 			if m.MountType == pb.MountType_SECRET && m.SecretOpt != nil {
 				switch m.SecretOpt.ID {
-				case "npmrc":
-					if m.Dest == "/root/.npmrc" {
-						sawSecretNpmrc = true
-					}
 				case "pypi_pass":
-					sawSecretPypi = true
+					if m.Dest == "/run/secrets/pypi_pass" {
+						sawSecretPypi = true
+					}
+				case "git_token":
+					if m.Dest == "/run/secrets/git_token" {
+						sawSecretGit = true
+					}
 				}
 			}
 			if m.MountType == pb.MountType_BIND && m.Readonly {
@@ -350,26 +344,28 @@ labels:
 	if !sawSSHMount {
 		t.Error("expected SSH socket mount")
 	}
-	if !sawSecretNpmrc || !sawSecretEnv || !sawSecretPypi {
-		t.Errorf("missing expected secrets: npmrc=%v env=%v pypi=%v",
-			sawSecretNpmrc, sawSecretEnv, sawSecretPypi)
+	if !sawSecretPypi || !sawSecretGit {
+		t.Errorf("missing expected secrets: pypi=%v git=%v", sawSecretPypi, sawSecretGit)
+	}
+	if !sawNetrcSetup {
+		t.Error("expected ephemeral .netrc setup in sh -c")
 	}
 	if !sawPyprojectRo || !sawLockfileRo {
 		t.Errorf("expected readonly bind mounts for pyproject.toml (%v) and uv.lock (%v)", sawPyprojectRo, sawLockfileRo)
 	}
 
-	// Verify ocispecs.Image fields.
+	// Verify ocispecs.Image fields use automatic non-root and project-derived values.
 	imgCfg := out.ImageConfig.Config
-	if imgCfg.User != "1000:1000" {
-		t.Errorf("expected user 1000:1000, got %q", imgCfg.User)
+	if imgCfg.User != "65532:65532" {
+		t.Errorf("expected user 65532:65532, got %q", imgCfg.User)
 	}
-	if imgCfg.WorkingDir != "/app" {
-		t.Errorf("expected workdir /app, got %q", imgCfg.WorkingDir)
+	if imgCfg.WorkingDir != "/home/nonroot/app" {
+		t.Errorf("expected workdir /home/nonroot/app, got %q", imgCfg.WorkingDir)
 	}
-	if len(imgCfg.Entrypoint) != 1 || imgCfg.Entrypoint[0] != "uvicorn" {
+	if len(imgCfg.Entrypoint) != 1 || imgCfg.Entrypoint[0] != "python" {
 		t.Errorf("unexpected entrypoint: %v", imgCfg.Entrypoint)
 	}
-	if len(imgCfg.Cmd) != 3 || imgCfg.Cmd[0] != "app:main" {
+	if len(imgCfg.Cmd) != 1 || imgCfg.Cmd[0] != "main.py" {
 		t.Errorf("unexpected cmd: %v", imgCfg.Cmd)
 	}
 	if _, ok := imgCfg.ExposedPorts["8000/tcp"]; !ok {
@@ -384,6 +380,9 @@ labels:
 	if imgCfg.Labels["org.opencontainers.image.revision"] != "deadbeef" {
 		t.Errorf("expected ExtraLabels revision=deadbeef, got %q", imgCfg.Labels["org.opencontainers.image.revision"])
 	}
+	if strings.Contains(imgCfg.Labels["mopy.sbom"], "secret.") || strings.Contains(imgCfg.Labels["mopy.sbom"], "oauth2") {
+		t.Errorf("mopy.sbom must not contain secrets or credentials, got: %s", imgCfg.Labels["mopy.sbom"])
+	}
 
 	// Verify Env is sorted deterministically.
 	for i := 1; i < len(imgCfg.Env); i++ {
@@ -391,5 +390,212 @@ labels:
 			t.Errorf("Env not sorted: %v", imgCfg.Env)
 			break
 		}
+	}
+}
+
+func TestBuildLLBDistrolessMultiVersionAndArchFallback(t *testing.T) {
+	amd64 := ocispecs.Platform{OS: "linux", Architecture: "amd64"}
+	arm64 := ocispecs.Platform{OS: "linux", Architecture: "arm64"}
+
+	cases := []struct {
+		python      string
+		platform    ocispecs.Platform
+		expectedImg string
+		expectSlim  bool
+		expectCopy  bool
+	}{
+		{"3.9", amd64, "gcr.io/distroless/python3-debian11:nonroot", false, false},
+		{"3.11", arm64, "gcr.io/distroless/python3-debian12:nonroot", false, false},
+		{"3.13", amd64, "gcr.io/distroless/python3-debian13:nonroot", false, false},
+		{"3.12", amd64, "gcr.io/distroless/cc-debian12:nonroot", true, true},
+		{"3.12", ocispecs.Platform{OS: "linux", Architecture: "386"}, "python:3.12-slim", true, false},
+		{"3.12", ocispecs.Platform{OS: "linux", Architecture: "arm", Variant: "v6"}, "python:3.12-slim", true, false},
+		{"3.12", ocispecs.Platform{OS: "linux", Architecture: "riscv64"}, "python:3.12-slim", true, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.python+"_"+tc.platform.Architecture+tc.platform.Variant, func(t *testing.T) {
+			cfg, err := config.NewFromBytes([]byte(`
+apiVersion: v2
+python: "` + tc.python + `"
+flavour: distroless
+`))
+			if err != nil {
+				t.Fatalf("NewFromBytes: %v", err)
+			}
+
+			out, err := BuildLLB(cfg, BuildOptions{TargetPlatform: &tc.platform})
+			if err != nil {
+				t.Fatalf("BuildLLB: %v", err)
+			}
+
+			ops := decodeOps(t, out.State)
+			srcs := sourceIdentifiers(ops)
+			if !containsSubstr(srcs, tc.expectedImg) {
+				t.Errorf("expected image %q in %v", tc.expectedImg, srcs)
+			}
+			if tc.expectSlim && !containsSubstr(srcs, "python:"+tc.python+"-slim") {
+				t.Errorf("expected python:%s-slim source in %v", tc.python, srcs)
+			}
+			if tc.expectCopy {
+				var sawPythonLibCopy bool
+				for _, op := range ops {
+					if fop := op.GetFile(); fop != nil {
+						for _, act := range fop.Actions {
+							if cp := act.GetCopy(); cp != nil && strings.Contains(cp.Dest, "/usr/local/lib/python") {
+								sawPythonLibCopy = true
+							}
+						}
+					}
+				}
+				if !sawPythonLibCopy {
+					t.Error("expected FileOp copying /usr/local/lib/python<major.minor> into cc-debian12")
+				}
+			}
+		})
+	}
+}
+
+func TestBuildLLBPlaceholdersAndAnnotations(t *testing.T) {
+	cfg, err := config.NewFromBytes([]byte(`
+apiVersion: v2
+python: "3.12"
+flavour: slim
+envs:
+  APP_VERSION: "${build-arg}"
+  GIT_SHA: "${build-arg.COMMIT_SHA}"
+  PY_VER: "${mopy.python.version}"
+  FROM_LABEL: "${org.opencontainers.image.source}"
+labels:
+  org.opencontainers.image.source: "${build-arg.REPO_URL}"
+  custom.chain: "py-${mopy.python.version}-${org.opencontainers.image.source}"
+annotations:
+  org.opencontainers.image.version: "${build-arg.APP_VERSION}"
+  org.opencontainers.image.source: "${org.opencontainers.image.source}"
+  com.example.sbom: "${mopy.sbom}"
+  com.example.api: "${mopy.version}"
+indices:
+  - url: "https://${build-arg.PYPI_HOST}/simple"
+    username: "${build-arg.PYPI_USER}"
+    password: "${secret.pypi_pass}"
+pip:
+  - "${build-arg.EXTRA_PKG}"
+`))
+	if err != nil {
+		t.Fatalf("NewFromBytes: %v", err)
+	}
+
+	out, err := BuildLLB(cfg, BuildOptions{
+		BuildArgs: map[string]string{
+			"APP_VERSION": "1.2.3",
+			"COMMIT_SHA":  "abc123",
+			"REPO_URL":    "https://gitlab.com/cmdjulian/mopy",
+			"PYPI_HOST":   "pypi.corp.internal",
+			"PYPI_USER":   "bot",
+			"EXTRA_PKG":   "httpx==0.27.0",
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildLLB: %v", err)
+	}
+
+	// Check labels.
+	labels := out.ImageConfig.Config.Labels
+	if labels["org.opencontainers.image.source"] != "https://gitlab.com/cmdjulian/mopy" {
+		t.Errorf("unexpected label source: %q", labels["org.opencontainers.image.source"])
+	}
+	if labels["custom.chain"] != "py-3.12-https://gitlab.com/cmdjulian/mopy" {
+		t.Errorf("unexpected chained label: %q", labels["custom.chain"])
+	}
+
+	// Check annotations.
+	if out.Annotations["org.opencontainers.image.version"] != "1.2.3" {
+		t.Errorf("unexpected annotation version: %q", out.Annotations["org.opencontainers.image.version"])
+	}
+	if out.Annotations["org.opencontainers.image.source"] != "https://gitlab.com/cmdjulian/mopy" {
+		t.Errorf("unexpected annotation source: %q", out.Annotations["org.opencontainers.image.source"])
+	}
+	if out.Annotations["com.example.api"] != "v2" {
+		t.Errorf("unexpected annotation api: %q", out.Annotations["com.example.api"])
+	}
+	if out.Annotations["com.example.sbom"] == "" || out.Annotations["com.example.sbom"] == "${mopy.sbom}" {
+		t.Errorf("expected expanded mopy.sbom in annotation, got %q", out.Annotations["com.example.sbom"])
+	}
+
+	// Check envs.
+	envMap := make(map[string]string)
+	for _, e := range out.ImageConfig.Config.Env {
+		k, v, _ := strings.Cut(e, "=")
+		envMap[k] = v
+	}
+	if envMap["APP_VERSION"] != "1.2.3" {
+		t.Errorf("expected APP_VERSION=1.2.3, got %q", envMap["APP_VERSION"])
+	}
+	if envMap["GIT_SHA"] != "abc123" {
+		t.Errorf("expected GIT_SHA=abc123, got %q", envMap["GIT_SHA"])
+	}
+	if envMap["PY_VER"] != "3.12" {
+		t.Errorf("expected PY_VER=3.12, got %q", envMap["PY_VER"])
+	}
+	if envMap["FROM_LABEL"] != "https://gitlab.com/cmdjulian/mopy" {
+		t.Errorf("expected FROM_LABEL=https://gitlab.com/cmdjulian/mopy, got %q", envMap["FROM_LABEL"])
+	}
+
+	// Check pip and index build-arg expansion.
+	ops := decodeOps(t, out.State)
+	var sawResolvedPipAndIndex bool
+	for _, ex := range execOps(ops) {
+		argsStr := strings.Join(ex.Meta.Args, " ")
+		if strings.Contains(argsStr, "https://pypi.corp.internal/simple") &&
+			strings.Contains(argsStr, "httpx==0.27.0") &&
+			strings.Contains(argsStr, "'bot'") {
+			sawResolvedPipAndIndex = true
+		}
+	}
+	if !sawResolvedPipAndIndex {
+		t.Error("expected build-arg placeholders resolved in pip and index args")
+	}
+}
+
+func TestBuildLLBUVLockAutoDetection(t *testing.T) {
+	cfgAuto, err := config.NewFromBytes([]byte(`
+apiVersion: v2
+python: "3.12"
+flavour: slim
+pip:
+  - flask
+`))
+	if err != nil {
+		t.Fatalf("NewFromBytes: %v", err)
+	}
+
+	outUV, err := BuildLLB(cfgAuto, BuildOptions{HasUVLock: true})
+	if err != nil {
+		t.Fatalf("BuildLLB HasUVLock=true: %v", err)
+	}
+	srcsUV := sourceIdentifiers(decodeOps(t, outUV.State))
+	if !containsSubstr(srcsUV, "ghcr.io/astral-sh/uv:latest") {
+		t.Errorf("expected uv auto-detection when HasUVLock=true, got %v", srcsUV)
+	}
+
+	// Explicit package-manager: pip must override HasUVLock=true.
+	cfgExplicitPip, err := config.NewFromBytes([]byte(`
+apiVersion: v2
+python: "3.12"
+flavour: slim
+package-manager: pip
+pip:
+  - flask
+`))
+	if err != nil {
+		t.Fatalf("NewFromBytes: %v", err)
+	}
+	outPip, err := BuildLLB(cfgExplicitPip, BuildOptions{HasUVLock: true})
+	if err != nil {
+		t.Fatalf("BuildLLB explicit pip: %v", err)
+	}
+	srcsPip := sourceIdentifiers(decodeOps(t, outPip.State))
+	if containsSubstr(srcsPip, "ghcr.io/astral-sh/uv:latest") {
+		t.Errorf("expected explicit pip to override HasUVLock=true, got %v", srcsPip)
 	}
 }
