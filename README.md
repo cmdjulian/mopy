@@ -52,38 +52,34 @@ docker run --rm -p 8000:8000 my-app:latest
 apiVersion: v2
 python: "3.12"
 flavour: slim
-package-manager: uv
 build-deps:
   - build-essential
   - libopenblas-dev
 runtime-deps:
   - libgomp1
 envs:
-  APP_ENV: production
+  APP_ENV: ${build-arg}
+  LOG_LEVEL: ${build-arg.CUSTOM_LOG_LEVEL}
 indices:
   - url: https://pypi.example.com/simple
-    username: token
-    password-secret: pypi-token
+    username: ${build-arg.PYPI_USER}
+    password: ${secret.pypi_token}
     trust: false
-secrets:
-  - id: netrc
-    target: /root/.netrc
 pip:
   - numpy==2.1.0
-  - git+https://github.com/org/repo.git@main
+  - git+https://oauth2:${secret.git_token}@github.com/org/repo.git@main
   - git+ssh://git@github.com/org/private-repo.git
   - ./requirements.txt
   - ./my_local_pkg/
 ports:
   - "8080/tcp"
-user: "65532:65532"
-workdir: /home/nonroot/app
-entrypoint: ["python", "-m", "uvicorn"]
-cmd: ["main:app", "--host", "0.0.0.0", "--port", "8080"]
 sbom: true
 labels:
   org.opencontainers.image.source: https://gitlab.com/org/app
   mopy.dependencies: ${mopy.sbom}
+annotations:
+  org.opencontainers.image.title: my-app
+  org.opencontainers.image.revision: ${build-arg.GIT_SHA}
 project: app/
 ```
 
@@ -94,46 +90,51 @@ project: app/
 | `apiVersion` | no | v1 | `enum: [v1, v2]` | `v1` | Mopyfile schema version. Must be `v2` to use v2 fields. |
 | `python` | **yes** | v1 | `string` | — | Python version (`^[2-9](\.\d{1,2})?(\.\d{1,2})?$`, e.g. `"3"`, `"3.12"`, `"3.12.4"`). Quote minor versions like `"3.10"` so YAML does not parse them as floats. |
 | `flavour` | no | v2 | `enum: [distroless, debian, slim, ubuntu, alpine]` | `distroless` | Base OS/runtime image flavour. |
-| `package-manager` | no | v2 | `enum: [pip, uv]` | `pip` | Python package installer used during the build stage. |
+| `package-manager` | no | v2 | `enum: [pip, uv]` | auto (`pip`) | Python package installer. When omitted, `mopy` auto-detects `uv` if `uv.lock` is present, otherwise defaults to `pip`. |
 | `build-deps` | no | v1 | `string[]` | `[]` | OS packages (`apt` or `apk` depending on flavour) installed in the **builder** stage only. Not included in the final image. |
 | `runtime-deps` | no | v2 | `string[]` | `[]` | OS packages installed in the **final runtime** image. Cannot be used with `flavour: distroless`. |
-| `envs` | no | v1 | `map[string]string` | `{}` | Environment variables set in both the builder and runtime stages. |
+| `envs` | no | v1 | `map[string]string` | `{}` | Environment variables set in both the builder and runtime stages. Supports `${build-arg}`, `${build-arg.<NAME>}`, and `${mopy.*}` placeholders. |
 | `indices` | no | v1 | [`Index[]`](#index) | `[]` | Additional PyPI package indices (`--extra-index-url`). |
-| `pip` | no | v1 | `string[]` | `[]` | Python dependencies: PyPI specs, `git+https://`, `git+ssh://`, `http(s)://` wheels, or relative local paths (`./...`). Absolute paths are rejected. |
-| `secrets` | no | v2 | [`Secret[]`](#secret) | `[]` | BuildKit secrets mounted during Python dependency installation. |
+| `pip` | no | v1 | `string[]` | `[]` | Python dependencies: PyPI specs, `git+https://`, `git+ssh://`, `http(s)://` wheels, or relative local paths (`./...`). Supports `${secret.<ID>}` and `${build-arg.<NAME>}` in URLs. |
 | `ports` | no | v2 | `string[]` | `[]` | Container ports to expose in `port[/tcp\|udp]` format (`1`–`65535`; defaults to `/tcp` if omitted). |
-| `user` | no | v2 | `string` | `65532:65532` | Runtime user (`user`, `uid`, `user:group`, or `uid:gid`). |
-| `workdir` | no | v2 | `string` | auto | Container working directory. Defaults to `/home/nonroot` if `project` is a `.py` file, or `/home/nonroot/<project-dir>` if `project` is a directory. |
-| `entrypoint` | no | v2 | `string[]` | auto | Overrides the container `ENTRYPOINT`. When `project` is set and `entrypoint` is omitted, defaults to `["python"]`. |
-| `cmd` | no | v2 | `string[]` | auto | Overrides the container `CMD`. When `project` is set and `cmd` is omitted, defaults to `["/home/nonroot/<file>.py"]` or `["main.py"]` for a directory. |
-| `sbom` | no | v1 | `boolean` | `true` | Adds the `mopy.sbom` OCI label containing a JSON array of `pip` entries (with HTTP(S) basic-auth credentials stripped). |
-| `labels` | no | v1 | `map[string]string` | `{}` | Custom OCI labels (override auto-generated labels). Supports `${key}` placeholder expansion (e.g. `${mopy.sbom}`). |
-| `project` | no | v1 | `string` | — | Relative path to a `.py` file or directory (copied to `/home/nonroot/<basename>`). Directories should contain `main.py` when using the default entrypoint/cmd. |
+| `sbom` | no | v1 | `boolean` | `true` | Adds the `mopy.sbom` OCI label containing a JSON array of `pip` entries (with credentials stripped). |
+| `labels` | no | v1 | `map[string]string` | `{}` | Custom OCI labels (override auto-generated labels). Supports `${mopy.sbom}`, `${build-arg}`, `${build-arg.<NAME>}`, and `${<label-key>}` placeholders. |
+| `annotations` | no | v2 | `map[string]string` | `{}` | Custom OCI image annotations attached to the final image. Supports `${build-arg}`, `${build-arg.<NAME>}`, `${mopy.*}`, and `${<label-key>}` placeholders. |
+| `project` | no | v1 | `string` | — | Relative path to a `.py` file or directory. `mopy` automatically runs it as a non-root user (`65532:65532`); directories must contain `main.py`. |
 
 #### `Index`
 
 | Field | Required | Since | Type | Default | Description |
 |---|---|---|---|---|---|
 | `url` | **yes** | v1 | `string` (URI) | — | Index URL (scheme + host required, e.g. `https://pypi.org/simple`). |
-| `username` | no | v1 | `string` | — | Username (or single-factor token when `password` and `password-secret` are omitted). |
-| `password` | no | v1 | `string` | — | Plaintext password (ignored if `username` is unset). Prefer `password-secret` in v2. |
-| `password-secret` | no | v2 | `string` | — | BuildKit secret ID for the index password, mounted at `/run/secrets/<id>` at build time so credentials never appear in LLB args or image history. |
+| `username` | no | v1 | `string` | — | Username (or single-factor token when `password` is omitted). Supports `${build-arg.<NAME>}` and `${secret.<ID>}`. |
+| `password` | no | v1 | `string` | — | Password. Supports `${secret.<ID>}` (recommended in v2 so credentials are mounted via BuildKit secrets and never stored in LLB or image history) or `${build-arg.<NAME>}`. |
 | `trust` | no | v1 | `boolean` | `false` | Marks the index host as trusted (`--trusted-host` for `pip`, `--allow-insecure-host` for `uv`). |
 
-#### `Secret`
+### Package Manager Detection
 
-| Field | Required | Since | Type | Default | Description |
-|---|---|---|---|---|---|
-| `id` | **yes** | v2 | `string` | — | BuildKit secret ID (must not contain whitespace or commas). |
-| `target` | no | v2 | `string` | `/run/secrets/<id>` | Mount path inside the builder container during dependency installation. |
-| `env` | no | v2 | `string` | — | Optional environment variable name to expose the secret as during dependency installation. |
+When `package-manager` is omitted, `mopy` selects the installer using the following precedence:
+1. **Explicit override**: `package-manager: pip` or `package-manager: uv` if set in `Mopyfile.yaml`.
+2. **Lockfile detection**: `uv` if `uv.lock` is referenced in `pip:` (or present in the build context).
+3. **Default**: `pip`.
+
+### Placeholders (`${...}`)
+
+`mopy` v2 supports placeholders across `envs`, `labels`, `annotations`, `indices`, and `pip`:
+
+| Placeholder | Where Supported | Resolution |
+|---|---|---|
+| `${build-arg}` | `envs`, `labels`, `annotations` | Resolves `--build-arg <KEY>=...` using the map entry's own key (e.g. `APP_ENV: ${build-arg}` reads `--build-arg APP_ENV=...`). |
+| `${build-arg.<NAME>}` | `envs`, `labels`, `annotations`, `indices`, `pip` | Resolves `--build-arg <NAME>=...` explicitly. |
+| `${secret.<ID>}` | `indices[].username`, `indices[].password`, `pip` (`https://` / `git+https://` URLs) | Mounts BuildKit `--secret id=<ID>` during dependency installation without baking credentials into LLB, image history, or `mopy.sbom`. |
+| `${mopy.sbom}`, `${mopy.version}`, `${mopy.python.version}` | `labels`, `envs`, `annotations` | Resolves built-in `mopy` metadata. |
+| `${<label-key>}` | `labels`, `envs`, `annotations` | References another label defined in `labels`. |
 
 ### v1 Compatibility & Migration Notes
 
 - **v1 files work as-is**: `apiVersion` defaults to `v1` when omitted, so existing v1 `Mopyfile.yaml` files remain valid without changes.
-- **Opt-in to v2**: Set `apiVersion: v2` to unlock `flavour`, `package-manager`, `runtime-deps`, `secrets`, `indices[].password-secret`, `ports`, `user`, `workdir`, `entrypoint`, and `cmd`. Using any v2-only field under `apiVersion: v1` fails validation with an explicit error.
+- **Opt-in to v2**: Set `apiVersion: v2` to unlock `flavour`, `package-manager`, `runtime-deps`, `ports`, `annotations`, and `${build-arg}` / `${secret.<ID>}` placeholders. Using any v2-only field under `apiVersion: v1` fails validation with an explicit error.
 - **`-dockerfile` flag removed**: `mopy` v2 compiles directly to BuildKit LLB; the legacy `-dockerfile` CLI flag was removed and now exits with an error. Use `-llb` or `-inspect` instead.
-- **`uv` is opt-in**: `package-manager` defaults to `pip` for full backward compatibility; set `package-manager: uv` in `apiVersion: v2` for faster installs.
 
 ---
 
@@ -143,13 +144,13 @@ project: app/
 
 | Flavour | Builder Image | Runtime Image | OS Pkg Manager | `runtime-deps` | Best For |
 |---|---|---|---|---|---|
-| `distroless` *(default)* | `python:<ver>` | `gcr.io/distroless/python3:nonroot` (Python 3.9 on `amd64`/`arm64`) or `python:<ver>-slim` | `apt` (builder only) | No | Minimal attack surface; default for pure-Python or statically linked apps. |
+| `distroless` *(default)* | `python:<ver>` | `gcr.io/distroless/python3-debian11:nonroot` (`3.9`), `python3-debian12:nonroot` (`3.11`), `python3-debian13:nonroot` (`3.13`), or `cc-debian12:nonroot` + Python copied from `python:<ver>-slim` (all other versions) | `apt` (builder only) | No | Minimal attack surface; default for pure-Python or statically linked apps. |
 | `slim` | `python:<ver>` | `python:<ver>-slim` | `apt` | Yes (`apt`) | Small Debian runtime when you need `runtime-deps` or a shell. |
 | `debian` | `python:<ver>` | `python:<ver>` | `apt` | Yes (`apt`) | Full Debian runtime with standard system libraries. |
 | `ubuntu` | `ubuntu:24.04` | `ubuntu:24.04` | `apt` | Yes (`apt`) | Ubuntu 24.04 LTS base and `apt` ecosystem. |
 | `alpine` | `python:<ver>-alpine` | `python:<ver>-alpine` | `apk` | Yes (`apk`) | Smallest footprint with `apk` packages (uses musl libc). |
 
-All non-distroless flavours automatically create a `nonroot` user (`65532:65532`) and run as `65532:65532` by default unless overridden via `user:`.
+All non-distroless flavours automatically create and run as a `nonroot` user (`65532:65532`).
 
 ---
 
@@ -157,7 +158,7 @@ All non-distroless flavours automatically create a `nonroot` user (`65532:65532`
 
 ### `--secret` (Private PyPI & Git)
 
-**Private PyPI index** using `indices[].password-secret`:
+**Private PyPI index** using `${secret.<ID>}`:
 
 ```yaml
 #syntax=cmdjulian/mopy
@@ -166,7 +167,7 @@ python: "3.12"
 indices:
   - url: https://pypi.internal.org/simple
     username: __token__
-    password-secret: pypi_token
+    password: ${secret.pypi_token}
 pip:
   - my-private-pkg
 ```
@@ -177,16 +178,40 @@ Pass the secret at build time without baking it into the image or LLB definition
 PYPI_TOKEN=secret-value docker build --secret id=pypi_token,env=PYPI_TOKEN -f Mopyfile.yaml .
 ```
 
-**Generic build-time secrets** (e.g. `.netrc` for private `git+https://` or custom auth) via `secrets:`:
+### `--build-arg` (Dynamic Values via `${build-arg}`)
 
 ```yaml
-secrets:
-  - id: netrc
-    target: /root/.netrc
+#syntax=cmdjulian/mopy
+apiVersion: v2
+python: "3.12"
+envs:
+  APP_ENV: ${build-arg}
+  LOG_LEVEL: ${build-arg.TARGET_LOG_LEVEL}
+project: app.py
 ```
 
 ```bash
-docker build --secret id=netrc,src=$HOME/.netrc -f Mopyfile.yaml .
+docker build --build-arg APP_ENV=production --build-arg TARGET_LOG_LEVEL=info -f Mopyfile.yaml .
+```
+
+**Private `git+https://` or `.whl` dependencies** using `${secret.<ID>}`:
+
+```yaml
+#syntax=cmdjulian/mopy
+apiVersion: v2
+python: "3.12"
+pip:
+  - git+https://oauth2:${secret.git_token}@github.com/org/private-repo.git@main
+  - https://token:${secret.whl_token}@company.org/simple/pkg.whl
+```
+
+`mopy` automatically mounts `--secret id=git_token` and `--secret id=whl_token` into an ephemeral `.netrc` during dependency installation and strips credentials from `mopy.sbom` and image history:
+
+```bash
+GIT_TOKEN=ghp_xxx WHL_TOKEN=yyy docker build \
+  --secret id=git_token,env=GIT_TOKEN \
+  --secret id=whl_token,env=WHL_TOKEN \
+  -f Mopyfile.yaml .
 ```
 
 ### `--ssh` (Private `git+ssh://` Dependencies)

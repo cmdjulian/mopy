@@ -15,10 +15,10 @@ import (
 )
 
 var (
-	httpPattern          = regexp.MustCompile(`^http(s)?://`)
-	gitHttpPattern       = regexp.MustCompile(`^git\+http(s)?://`)
-	pythonVersionPattern = regexp.MustCompile(`^[2-9](\.\d{1,2})?(\.\d{1,2})?$`)
-	userPartPattern      = regexp.MustCompile(`^(\d+|[a-z_][a-z0-9_-]*\$?)$`)
+	httpPattern              = regexp.MustCompile(`^http(s)?://`)
+	gitHttpPattern           = regexp.MustCompile(`^git\+http(s)?://`)
+	pythonVersionPattern     = regexp.MustCompile(`^[2-9](\.\d{1,2})?(\.\d{1,2})?$`)
+	secretPlaceholderPattern = regexp.MustCompile(`\$\{secret\.[^}]+\}`)
 
 	validFlavours = map[string]struct{}{
 		"distroless": {},
@@ -73,31 +73,19 @@ type Config struct {
 	Sbom            *bool             `default:"true" yaml:"sbom"`
 
 	// v2 fields
-	Flavour        string   `default:"distroless" yaml:"flavour"`
-	PackageManager string   `default:"pip" yaml:"package-manager"`
-	RuntimeDeps    []string `yaml:"runtime-deps"`
-	User           string   `yaml:"user"`
-	Ports          []string `yaml:"ports"`
-	Workdir        string   `yaml:"workdir"`
-	Entrypoint     []string `yaml:"entrypoint"`
-	Cmd            []string `yaml:"cmd"`
-	Secrets        []Secret `yaml:"secrets"`
+	Flavour        string            `default:"distroless" yaml:"flavour"`
+	PackageManager string            `yaml:"package-manager"`
+	RuntimeDeps    []string          `yaml:"runtime-deps"`
+	Ports          []string          `yaml:"ports"`
+	Annotations    map[string]string `yaml:"annotations"`
 }
 
 // Index represents a custom PyPI package index.
 type Index struct {
-	Url            string `yaml:"url"`
-	Username       string `yaml:"username"`
-	Password       string `yaml:"password"`
-	PasswordSecret string `yaml:"password-secret"`
-	Trust          bool   `default:"false" yaml:"trust"`
-}
-
-// Secret represents a BuildKit secret mount configuration.
-type Secret struct {
-	ID     string `yaml:"id"`
-	Target string `yaml:"target"`
-	Env    string `yaml:"env"`
+	Url      string `yaml:"url"`
+	Username string `yaml:"username"`
+	Password string `yaml:"password"`
+	Trust    bool   `default:"false" yaml:"trust"`
 }
 
 // ApplyDefaults populates default values for unset Config fields.
@@ -111,9 +99,6 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Flavour == "" {
 		c.Flavour = "distroless"
-	}
-	if c.PackageManager == "" {
-		c.PackageManager = "pip"
 	}
 }
 
@@ -216,24 +201,9 @@ func (c *Config) validateV2Fields() error {
 		}
 	}
 
-	if c.User != "" {
-		if err := validateUser(c.User); err != nil {
-			return err
-		}
-	}
-
 	for _, p := range c.Ports {
 		if err := validatePort(p); err != nil {
 			return err
-		}
-	}
-
-	for i, s := range c.Secrets {
-		if strings.TrimSpace(s.ID) == "" {
-			return fmt.Errorf("secrets[%d]: id cannot be empty", i)
-		}
-		if strings.ContainsAny(s.ID, " \t\n\r,") {
-			return fmt.Errorf("secrets[%d]: id %q cannot contain whitespace or commas", i, s.ID)
 		}
 	}
 
@@ -244,44 +214,36 @@ func (c *Config) rejectV2OnlyFields() error {
 	switch {
 	case c.Flavour != "" && c.Flavour != "distroless":
 		return fmt.Errorf("flavour %q requires apiVersion: v2", c.Flavour)
-	case c.PackageManager != "" && c.PackageManager != "pip":
+	case c.PackageManager != "":
 		return fmt.Errorf("package-manager %q requires apiVersion: v2", c.PackageManager)
 	case len(c.RuntimeDeps) > 0:
 		return errors.New("runtime-deps requires apiVersion: v2")
-	case c.User != "":
-		return errors.New("user requires apiVersion: v2")
 	case len(c.Ports) > 0:
 		return errors.New("ports requires apiVersion: v2")
-	case c.Workdir != "":
-		return errors.New("workdir requires apiVersion: v2")
-	case len(c.Entrypoint) > 0:
-		return errors.New("entrypoint requires apiVersion: v2")
-	case len(c.Cmd) > 0:
-		return errors.New("cmd requires apiVersion: v2")
-	case len(c.Secrets) > 0:
-		return errors.New("secrets requires apiVersion: v2")
+	case len(c.Annotations) > 0:
+		return errors.New("annotations requires apiVersion: v2")
 	}
 
-	for i, idx := range c.Indices {
-		if idx.PasswordSecret != "" {
-			return fmt.Errorf("indices[%d].password-secret requires apiVersion: v2", i)
-		}
-	}
 	return nil
 }
 
-func validateUser(user string) error {
-	if strings.ContainsAny(user, " \t\n\r") {
-		return fmt.Errorf("invalid user %q: cannot contain whitespace", user)
+// ResolvedPackageManager returns the effective Python package manager using the
+// precedence: explicit PackageManager -> "uv" if uv.lock is in PipDependencies
+// or hasUVLockInContext -> "pip".
+func (c *Config) ResolvedPackageManager(hasUVLockInContext bool) string {
+	if c.PackageManager != "" {
+		return c.PackageManager
 	}
-	uid, gid, hasColon := strings.Cut(user, ":")
-	if !userPartPattern.MatchString(uid) {
-		return fmt.Errorf("invalid user %q", user)
+	if hasUVLockInContext {
+		return "uv"
 	}
-	if hasColon && !userPartPattern.MatchString(gid) {
-		return fmt.Errorf("invalid user %q", user)
+	for _, dep := range c.PipDependencies {
+		trimmed := strings.TrimSpace(dep)
+		if trimmed == "uv.lock" || strings.HasSuffix(trimmed, "/uv.lock") {
+			return "uv"
+		}
 	}
-	return nil
+	return "pip"
 }
 
 func validatePort(portSpec string) error {
@@ -296,7 +258,7 @@ func validatePort(portSpec string) error {
 	return nil
 }
 
-// MaskedDependencies returns a copy of PipDependencies with HTTP(S) credentials stripped.
+// MaskedDependencies returns a copy of PipDependencies with HTTP(S) credentials and ${secret.<ID>} placeholders stripped.
 func (c *Config) MaskedDependencies() []string {
 	if c.PipDependencies == nil {
 		return nil
@@ -308,16 +270,20 @@ func (c *Config) MaskedDependencies() []string {
 	for i, dependency := range dependencies {
 		switch {
 		case httpPattern.MatchString(dependency):
-			ref, err := url.Parse(dependency)
+			cleaned := secretPlaceholderPattern.ReplaceAllString(dependency, "")
+			ref, err := url.Parse(cleaned)
 			if err != nil {
+				dependencies[i] = cleaned
 				continue
 			}
 			ref.User = nil
 			dependencies[i] = ref.String()
 
 		case gitHttpPattern.MatchString(dependency):
-			ref, err := url.Parse(dependency[4:])
+			cleaned := secretPlaceholderPattern.ReplaceAllString(dependency[4:], "")
+			ref, err := url.Parse(cleaned)
 			if err != nil {
+				dependencies[i] = "git+" + cleaned
 				continue
 			}
 			ref.User = nil

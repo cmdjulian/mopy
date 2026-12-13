@@ -30,8 +30,8 @@ func TestNewFromBytes(t *testing.T) {
 		if cfg.Flavour != "distroless" {
 			t.Errorf("Flavour = %q, want %q", cfg.Flavour, "distroless")
 		}
-		if cfg.PackageManager != "pip" {
-			t.Errorf("PackageManager = %q, want %q", cfg.PackageManager, "pip")
+		if cfg.PackageManager != "" {
+			t.Errorf("PackageManager = %q, want empty", cfg.PackageManager)
 		}
 	})
 
@@ -106,27 +106,17 @@ build-deps:
   - gcc
 runtime-deps:
   - libpq5
-user: "1000:1000"
 ports:
   - "8000"
   - "8443/tcp"
   - "5353/udp"
-workdir: /app
-entrypoint:
-  - python
-  - -m
-cmd:
-  - uvicorn
-  - app:main
-secrets:
-  - id: npmrc
-    target: /root/.npmrc
-  - id: api_token
-    env: API_TOKEN
+annotations:
+  org.opencontainers.image.title: mopy-v2
+  org.opencontainers.image.description: ${mopy.sbom}
 indices:
   - url: https://pypi.internal.example/simple
     username: ci
-    password-secret: pypi_pass
+    password: ${secret.pypi_pass}
     trust: false
 pip:
   - fastapi>=0.110
@@ -149,33 +139,21 @@ sbom: true
 		if !reflect.DeepEqual(cfg.RuntimeDeps, []string{"libpq5"}) {
 			t.Errorf("RuntimeDeps = %v, want [libpq5]", cfg.RuntimeDeps)
 		}
-		if cfg.User != "1000:1000" {
-			t.Errorf("User = %q, want 1000:1000", cfg.User)
-		}
 		if !reflect.DeepEqual(cfg.Ports, []string{"8000", "8443/tcp", "5353/udp"}) {
 			t.Errorf("Ports = %v", cfg.Ports)
 		}
-		if cfg.Workdir != "/app" {
-			t.Errorf("Workdir = %q, want /app", cfg.Workdir)
+		wantAnnotations := map[string]string{
+			"org.opencontainers.image.title":       "mopy-v2",
+			"org.opencontainers.image.description": "${mopy.sbom}",
 		}
-		if !reflect.DeepEqual(cfg.Entrypoint, []string{"python", "-m"}) {
-			t.Errorf("Entrypoint = %v", cfg.Entrypoint)
-		}
-		if !reflect.DeepEqual(cfg.Cmd, []string{"uvicorn", "app:main"}) {
-			t.Errorf("Cmd = %v", cfg.Cmd)
-		}
-		wantSecrets := []Secret{
-			{ID: "npmrc", Target: "/root/.npmrc"},
-			{ID: "api_token", Env: "API_TOKEN"},
-		}
-		if !reflect.DeepEqual(cfg.Secrets, wantSecrets) {
-			t.Errorf("Secrets = %+v, want %+v", cfg.Secrets, wantSecrets)
+		if !reflect.DeepEqual(cfg.Annotations, wantAnnotations) {
+			t.Errorf("Annotations = %+v, want %+v", cfg.Annotations, wantAnnotations)
 		}
 		wantIndices := []Index{{
-			Url:            "https://pypi.internal.example/simple",
-			Username:       "ci",
-			PasswordSecret: "pypi_pass",
-			Trust:          false,
+			Url:      "https://pypi.internal.example/simple",
+			Username: "ci",
+			Password: "${secret.pypi_pass}",
+			Trust:    false,
 		}}
 		if !reflect.DeepEqual(cfg.Indices, wantIndices) {
 			t.Errorf("Indices = %+v, want %+v", cfg.Indices, wantIndices)
@@ -400,23 +378,6 @@ func TestValidate(t *testing.T) {
 		}
 	})
 
-	t.Run("v2 user", func(t *testing.T) {
-		valid := []string{"1000", "1000:1000", "appuser", "appuser:appgroup", "1000:appgroup", "nobody"}
-		for _, u := range valid {
-			c := &Config{ApiVersion: "v2", PythonVersion: "3.11", User: u}
-			if err := c.Validate(); err != nil {
-				t.Errorf("Validate() unexpected error for user %q: %v", u, err)
-			}
-		}
-		invalid := []string{":1000", "1000:", "a:b:c", "bad user", "123user"}
-		for _, u := range invalid {
-			c := &Config{ApiVersion: "v2", PythonVersion: "3.11", User: u}
-			if err := c.Validate(); err == nil {
-				t.Errorf("Validate() expected error for user %q, got nil", u)
-			}
-		}
-	})
-
 	t.Run("v2 ports", func(t *testing.T) {
 		valid := []string{"80", "8080/tcp", "53/udp", "1", "65535"}
 		for _, p := range valid {
@@ -434,31 +395,14 @@ func TestValidate(t *testing.T) {
 		}
 	})
 
-	t.Run("v2 secrets", func(t *testing.T) {
-		valid := &Config{
+	t.Run("v2 annotations", func(t *testing.T) {
+		c := &Config{
 			ApiVersion:    "v2",
 			PythonVersion: "3.11",
-			Secrets: []Secret{
-				{ID: "mysecret"},
-				{ID: "npmrc", Target: "/root/.npmrc"},
-				{ID: "token", Env: "TOKEN"},
-			},
+			Annotations:   map[string]string{"org.opencontainers.image.title": "demo"},
 		}
-		if err := valid.Validate(); err != nil {
-			t.Errorf("Validate() unexpected error for valid secrets: %v", err)
-		}
-
-		invalid := [][]Secret{
-			{{ID: ""}},
-			{{ID: "   "}},
-			{{ID: "bad id"}},
-			{{ID: "bad,id"}},
-		}
-		for _, s := range invalid {
-			c := &Config{ApiVersion: "v2", PythonVersion: "3.11", Secrets: s}
-			if err := c.Validate(); err == nil {
-				t.Errorf("Validate() expected error for secrets %+v, got nil", s)
-			}
+		if err := c.Validate(); err != nil {
+			t.Errorf("Validate() unexpected error for annotations: %v", err)
 		}
 	})
 
@@ -468,15 +412,11 @@ func TestValidate(t *testing.T) {
 			cfg  *Config
 		}{
 			{"flavour", &Config{ApiVersion: "v1", PythonVersion: "3.11", Flavour: "slim"}},
-			{"package-manager", &Config{ApiVersion: "v1", PythonVersion: "3.11", PackageManager: "uv"}},
+			{"package-manager uv", &Config{ApiVersion: "v1", PythonVersion: "3.11", PackageManager: "uv"}},
+			{"package-manager pip", &Config{ApiVersion: "v1", PythonVersion: "3.11", PackageManager: "pip"}},
 			{"runtime-deps", &Config{ApiVersion: "v1", PythonVersion: "3.11", RuntimeDeps: []string{"curl"}}},
-			{"user", &Config{ApiVersion: "v1", PythonVersion: "3.11", User: "1000"}},
 			{"ports", &Config{ApiVersion: "v1", PythonVersion: "3.11", Ports: []string{"8080"}}},
-			{"workdir", &Config{ApiVersion: "v1", PythonVersion: "3.11", Workdir: "/app"}},
-			{"entrypoint", &Config{ApiVersion: "v1", PythonVersion: "3.11", Entrypoint: []string{"python"}}},
-			{"cmd", &Config{ApiVersion: "v1", PythonVersion: "3.11", Cmd: []string{"app.py"}}},
-			{"secrets", &Config{ApiVersion: "v1", PythonVersion: "3.11", Secrets: []Secret{{ID: "s"}}}},
-			{"password-secret", &Config{ApiVersion: "v1", PythonVersion: "3.11", Indices: []Index{{Url: "https://pypi.org/simple", PasswordSecret: "sec"}}}},
+			{"annotations", &Config{ApiVersion: "v1", PythonVersion: "3.11", Annotations: map[string]string{"k": "v"}}},
 		}
 		for _, tc := range v1Cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -488,15 +428,85 @@ func TestValidate(t *testing.T) {
 	})
 }
 
+func TestResolvedPackageManager(t *testing.T) {
+	tests := []struct {
+		name               string
+		cfg                *Config
+		hasUVLockInContext bool
+		want               string
+	}{
+		{
+			name:               "explicit pip overrides uv.lock in deps and context",
+			cfg:                &Config{PackageManager: "pip", PipDependencies: []string{"./uv.lock"}},
+			hasUVLockInContext: true,
+			want:               "pip",
+		},
+		{
+			name:               "explicit uv without lockfile",
+			cfg:                &Config{PackageManager: "uv"},
+			hasUVLockInContext: false,
+			want:               "uv",
+		},
+		{
+			name:               "omitted with uv.lock in context",
+			cfg:                &Config{},
+			hasUVLockInContext: true,
+			want:               "uv",
+		},
+		{
+			name:               "omitted with ./uv.lock in pip deps",
+			cfg:                &Config{PipDependencies: []string{"./uv.lock"}},
+			hasUVLockInContext: false,
+			want:               "uv",
+		},
+		{
+			name:               "omitted with subdir uv.lock in pip deps",
+			cfg:                &Config{PipDependencies: []string{"./sub/uv.lock"}},
+			hasUVLockInContext: false,
+			want:               "uv",
+		},
+		{
+			name:               "omitted with bare uv.lock in pip deps",
+			cfg:                &Config{PipDependencies: []string{"uv.lock"}},
+			hasUVLockInContext: false,
+			want:               "uv",
+		},
+		{
+			name:               "omitted with non-matching lockfile name",
+			cfg:                &Config{PipDependencies: []string{"./my-uv.lock"}},
+			hasUVLockInContext: false,
+			want:               "pip",
+		},
+		{
+			name:               "omitted with no lockfile defaults to pip",
+			cfg:                &Config{PipDependencies: []string{"./requirements.txt"}},
+			hasUVLockInContext: false,
+			want:               "pip",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.cfg.ResolvedPackageManager(tt.hasUVLockInContext); got != tt.want {
+				t.Errorf("ResolvedPackageManager(%v) = %q, want %q", tt.hasUVLockInContext, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestMaskedDependencies(t *testing.T) {
 	c := &Config{
 		PipDependencies: []string{
 			"numpy==1.22",
 			"http://user:pass@example.com/pkg.whl",
 			"https://token@example.com/pkg.tar.gz",
+			"https://token:${secret.whl_token}@company.org/simple/pkg.whl",
+			"https://${secret.whl_token}@company.org/simple/pkg2.whl",
+			"https://company.org/simple/pkg3.whl?token=${secret.q_token}",
 			"https://example.com/noauth.whl",
 			"git+http://user:secret@github.com/org/repo.git",
 			"git+https://user:secret@github.com/org/repo.git@dev",
+			"git+https://oauth2:${secret.git_token}@github.com/org/private.git@main",
 			"git+https://github.com/org/public.git",
 			"git+ssh://git@github.com/org/private.git",
 			"./requirements.txt",
@@ -509,9 +519,13 @@ func TestMaskedDependencies(t *testing.T) {
 		"numpy==1.22",
 		"http://example.com/pkg.whl",
 		"https://example.com/pkg.tar.gz",
+		"https://company.org/simple/pkg.whl",
+		"https://company.org/simple/pkg2.whl",
+		"https://company.org/simple/pkg3.whl?token=",
 		"https://example.com/noauth.whl",
 		"git+http://github.com/org/repo.git",
 		"git+https://github.com/org/repo.git@dev",
+		"git+https://github.com/org/private.git@main",
 		"git+https://github.com/org/public.git",
 		"git+ssh://git@github.com/org/private.git",
 		"./requirements.txt",
