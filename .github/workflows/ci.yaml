@@ -63,6 +63,7 @@ jobs:
           verify_example() {
             local name="$1"
             local expected_python="$2"
+            local expected_mopy_ver="${3:-v1}"
             local image="mopy-smoke-${name}:test"
 
             echo "=== Building example/${name} ==="
@@ -88,21 +89,45 @@ jobs:
               echo "ERROR: expected non-empty mopy.sbom label" >&2
               exit 1
             fi
-            if [ -z "${mopy_ver}" ]; then
-              echo "ERROR: expected non-empty mopy.version label" >&2
+            if [ "${mopy_ver}" != "${expected_mopy_ver}" ]; then
+              echo "ERROR: expected mopy.version=${expected_mopy_ver}, got ${mopy_ver}" >&2
               exit 1
             fi
           }
 
-          verify_example "minimal" "3.9"
-          verify_example "hello-world" "3.11"
-          verify_example "requirements.txt" "3.7"
+          verify_example "minimal" "3.9" "v1"
+          verify_example "hello-world" "3.11" "v1"
+          verify_example "requirements.txt" "3.7" "v1"
+          verify_example "v2-alpine" "3.12" "v2"
+          verify_example "v2-uv" "3.12" "v2"
 
           echo "=== Running example/hello-world ==="
           output="$(docker run --rm mopy-smoke-hello-world:test)"
           echo "Output: ${output}"
           if [ "${output}" != "Hello World!" ]; then
             echo "ERROR: expected 'Hello World!', got '${output}'" >&2
+            exit 1
+          fi
+
+          echo "=== Running example/v2-alpine ==="
+          alpine_ports="$(docker inspect --format '{{ json .Config.ExposedPorts }}' mopy-smoke-v2-alpine:test)"
+          echo "ExposedPorts: ${alpine_ports}"
+          if ! echo "${alpine_ports}" | grep -q "8080/tcp"; then
+            echo "ERROR: expected 8080/tcp in ExposedPorts, got '${alpine_ports}'" >&2
+            exit 1
+          fi
+          alpine_output="$(docker run --rm mopy-smoke-v2-alpine:test)"
+          echo "Output: ${alpine_output}"
+          if ! echo "${alpine_output}" | grep -qE "^Hello from v2-alpine! \(curl=/.+/curl\)$"; then
+            echo "ERROR: unexpected output from v2-alpine: '${alpine_output}'" >&2
+            exit 1
+          fi
+
+          echo "=== Running example/v2-uv ==="
+          uv_output="$(docker run --rm mopy-smoke-v2-uv:test)"
+          echo "Output: ${uv_output}"
+          if [ "${uv_output}" != "Hello from v2-uv! (six==1.16.0)" ]; then
+            echo "ERROR: expected 'Hello from v2-uv! (six==1.16.0)', got '${uv_output}'" >&2
             exit 1
           fi
 

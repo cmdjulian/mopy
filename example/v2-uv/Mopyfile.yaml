@@ -1,0 +1,11 @@
+#syntax=cmdjulian/mopy:v2
+
+apiVersion: v2
+python: "3.12"
+flavour: debian
+package-manager: uv
+
+pip:
+  - ./requirements.txt
+
+project: main.py
